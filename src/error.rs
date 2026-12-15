@@ -44,7 +44,13 @@ pub struct ApiError {
     status: StatusCode,
     body: String,
     detail: Option<String>,
+    error_code: Option<String>,
+    recommended_version: Option<String>,
 }
+
+/// `errorCode` the backend answers with when it refuses this client's version
+/// (og `CLIENT_VERSION_UNSUPPORTED`, `utils/errors.utils.ts`).
+pub const CLIENT_VERSION_UNSUPPORTED: &str = "CLIENT_VERSION_UNSUPPORTED";
 
 impl ApiError {
     /// Build the error from an already-read body. `context` is the short call
@@ -53,11 +59,23 @@ impl ApiError {
     pub fn new(context: impl Into<String>, status: StatusCode, body: impl Into<String>) -> Self {
         let body = body.into();
         let detail = Self::extract_detail(&body);
+        let json: Option<Value> = serde_json::from_str(&body).ok();
+        let str_field = |key: &str| {
+            json.as_ref()
+                .and_then(|j| j.get(key))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+        };
+        let error_code = str_field("errorCode");
+        let recommended_version = str_field("recommendedVersion");
         ApiError {
             context: context.into(),
             status,
             body,
             detail,
+            error_code,
+            recommended_version,
         }
     }
 
@@ -94,6 +112,26 @@ impl ApiError {
     /// The server-provided explanation, when the body carried one.
     pub fn detail(&self) -> Option<&str> {
         self.detail.as_deref()
+    }
+
+    /// The machine-readable `errorCode` of the body, when present
+    /// (e.g. [`CLIENT_VERSION_UNSUPPORTED`]).
+    pub fn error_code(&self) -> Option<&str> {
+        self.error_code.as_deref()
+    }
+
+    /// The `recommendedVersion` the backend suggests upgrading to, when present.
+    pub fn recommended_version(&self) -> Option<&str> {
+        self.recommended_version.as_deref()
+    }
+
+    /// Whether the backend refused the request because it no longer supports
+    /// this client's version (`errorCode: CLIENT_VERSION_UNSUPPORTED`, og
+    /// `ErrorUtils.isClientVersionUnsupported`). The session itself is still
+    /// valid: front-ends should not drop credentials, and should stop retrying
+    /// rather than treat it as transient.
+    pub fn is_client_version_unsupported(&self) -> bool {
+        self.error_code() == Some(CLIENT_VERSION_UNSUPPORTED)
     }
 
     /// Pull the human-readable detail out of a JSON error body, mirroring the
@@ -139,9 +177,42 @@ impl fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+/// Whether anywhere in `err`'s chain is an [`ApiError`] for which
+/// [`ApiError::is_client_version_unsupported`] holds.
+pub fn is_client_version_unsupported(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|e| e.downcast_ref::<ApiError>())
+        .any(ApiError::is_client_version_unsupported)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_version_unsupported_is_detected() {
+        let e = ApiError::new(
+            "getFolderMeta",
+            StatusCode::FORBIDDEN,
+            r#"{"statusCode":403,"message":"Please update","errorCode":"CLIENT_VERSION_UNSUPPORTED","recommendedVersion":"1.6.13"}"#,
+        );
+        assert!(e.is_client_version_unsupported());
+        assert_eq!(e.error_code(), Some(CLIENT_VERSION_UNSUPPORTED));
+        assert_eq!(e.recommended_version(), Some("1.6.13"));
+        assert_eq!(e.detail(), Some("Please update"));
+
+        let wrapped = anyhow::Error::new(e).context("listing folder");
+        assert!(is_client_version_unsupported(&wrapped));
+    }
+
+    #[test]
+    fn ordinary_errors_are_not_client_version_unsupported() {
+        let e = ApiError::new("x", StatusCode::FORBIDDEN, r#"{"message":"Forbidden"}"#);
+        assert!(!e.is_client_version_unsupported());
+        assert_eq!(e.error_code(), None);
+        assert!(!is_client_version_unsupported(&anyhow::anyhow!("plain")));
+        assert!(!ApiError::new("x", StatusCode::BAD_GATEWAY, "<html/>").is_client_version_unsupported());
+    }
 
     #[test]
     fn detail_from_string_message() {

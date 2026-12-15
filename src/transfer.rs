@@ -408,7 +408,7 @@ where
 
 /// Create a folder, retrying transient failures. If the API reports the folder
 /// already exists, looks up and returns the *existing* folder's uuid instead of
-/// giving up — paginating the parent's subfolders (via [`DriveApi::get_folder_subfolders`])
+/// giving up — paginating the parent's subfolders (via [`DriveApi::folder_subfolders_page`])
 /// and matching by exact name, the same "list children, match by name" pattern
 /// `internxt-cli-rust`'s serve-tree cache-miss fallback uses. This lets callers keep
 /// using the returned uuid as a parent for further creates, instead of treating a
@@ -446,9 +446,9 @@ pub async fn create_folder_with_retry(
     Ok(None)
 }
 
-/// Look up a direct subfolder of `parent_uuid` by exact (plain) name, paginating
-/// through `get_folder_subfolders` (50 per page) until a match is found or the
-/// listing is exhausted. Only `EXISTS`-status entries count — a trashed/deleted
+/// Look up a direct subfolder of `parent_uuid` by exact (plain) name, paging
+/// through [`DriveApi::folder_subfolders_page`] until a match is found or the
+/// listing is exhausted. Only `EXISTS` entries are listed, so a trashed/deleted
 /// folder with the same name doesn't count as a collision.
 #[cfg(feature = "fs")]
 async fn find_existing_folder(
@@ -457,21 +457,13 @@ async fn find_existing_folder(
     parent_uuid: &str,
     name: &str,
 ) -> Result<Option<String>> {
-    let mut offset: u32 = 0;
+    let mut from: Option<crate::api::PageCursor> = None;
+    let mut guard = crate::api::PageGuard::default();
     loop {
-        let page = api.get_folder_subfolders(token, parent_uuid, offset).await?;
-        let items = page
-            .get("folders")
-            .or_else(|| page.get("result"))
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let got = items.len() as u32;
-        for item in &items {
-            let status = item.get("status").and_then(|s| s.as_str()).unwrap_or("");
-            if !status.is_empty() && status != "EXISTS" {
-                continue;
-            }
+        let page = api
+            .folder_subfolders_page(token, parent_uuid, from.as_ref())
+            .await?;
+        for item in &page.items {
             let plain_name = item.get("plainName").and_then(|s| s.as_str()).unwrap_or("");
             if plain_name == name {
                 let uuid = item.get("uuid").and_then(|s| s.as_str()).unwrap_or_default();
@@ -480,10 +472,13 @@ async fn find_existing_folder(
                 }
             }
         }
-        if got < 50 {
-            return Ok(None);
+        match page.next {
+            Some(next) => {
+                guard.advance("subfolder lookup", &next)?;
+                from = Some(next);
+            }
+            None => return Ok(None),
         }
-        offset += got;
     }
 }
 
@@ -609,16 +604,19 @@ mod tests {
     #[tokio::test]
     async fn already_exists_skips_non_exists_status_and_paginates() {
         let _guard = ENV_LOCK.lock().await;
-        // Page 1: 50 entries (forces a second page) none matching by name (one
-        // matches by name but is TRASHED, so it must not count); page 2 has the
-        // real match.
+        // Page 1 carries a nextCursor (forces a second page) and no live match
+        // (one matches by name but is TRASHED, so it must not count); page 2 has
+        // the real match.
         let mut page1_items = vec![
             r#"{"uuid":"trashed-uuid","plainName":"docs","status":"TRASHED"}"#.to_string(),
         ];
         for i in 0..49 {
             page1_items.push(format!(r#"{{"uuid":"other-{i}","plainName":"other-{i}","status":"EXISTS"}}"#));
         }
-        let page1 = format!(r#"{{"folders":[{}]}}"#, page1_items.join(","));
+        let page1 = format!(
+            r#"{{"folders":[{}],"nextCursor":"page-2"}}"#,
+            page1_items.join(",")
+        );
         let page2 =
             r#"{"folders":[{"uuid":"real-uuid","plainName":"docs","status":"EXISTS"}]}"#.to_string();
         let base = mock_server(vec![

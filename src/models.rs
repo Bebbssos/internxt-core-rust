@@ -262,25 +262,65 @@ pub struct FileParentFolder {
     pub status: Option<String>,
 }
 
-/// A thumbnail as returned inside a folder-content file listing (`files[].thumbnails[]`
-/// of `/folders/content/{uuid}/files`; the `/meta` endpoint omits it). Enough to
-/// download it (bucket + network file id) and describe it.
+/// A thumbnail as returned inside a folder-content file listing (`files[].thumbnails[]`;
+/// the `/meta` endpoint omits it). Enough to download it (bucket + network file id)
+/// and describe it.
+///
+/// The old offset listing (`/folders/content/{uuid}/files`) answers in snake_case
+/// (`bucket_id`, `max_width`, ...); the cursor listing (`/folders/v2/content/...`,
+/// `ThumbnailDto`) answers in camelCase (`bucketId`, `maxWidth`, ...). Both are
+/// accepted, even together in one object (camelCase wins); a plain serde
+/// `alias` would reject that as a duplicate field and fail the whole listing.
 #[derive(Deserialize, Debug, Clone)]
+#[serde(from = "RawThumbnailMeta")]
 pub struct ThumbnailMeta {
-    #[serde(default)]
     pub id: u64,
-    #[serde(rename = "bucket_id", default)]
     pub bucket_id: String,
-    #[serde(rename = "bucket_file", default)]
     pub bucket_file: String,
-    #[serde(rename = "type", default)]
     pub thumbnail_type: String,
-    #[serde(default)]
     pub size: SizeField,
-    #[serde(rename = "max_width", default)]
     pub max_width: u32,
-    #[serde(rename = "max_height", default)]
     pub max_height: u32,
+}
+
+#[derive(Deserialize)]
+struct RawThumbnailMeta {
+    #[serde(default)]
+    id: u64,
+    #[serde(rename = "bucketId", default)]
+    bucket_id_camel: Option<String>,
+    #[serde(rename = "bucket_id", default)]
+    bucket_id_snake: Option<String>,
+    #[serde(rename = "bucketFile", default)]
+    bucket_file_camel: Option<String>,
+    #[serde(rename = "bucket_file", default)]
+    bucket_file_snake: Option<String>,
+    #[serde(rename = "type", default)]
+    thumbnail_type: String,
+    #[serde(default)]
+    size: SizeField,
+    #[serde(rename = "maxWidth", default)]
+    max_width_camel: Option<u32>,
+    #[serde(rename = "max_width", default)]
+    max_width_snake: Option<u32>,
+    #[serde(rename = "maxHeight", default)]
+    max_height_camel: Option<u32>,
+    #[serde(rename = "max_height", default)]
+    max_height_snake: Option<u32>,
+}
+
+impl From<RawThumbnailMeta> for ThumbnailMeta {
+    fn from(r: RawThumbnailMeta) -> Self {
+        ThumbnailMeta {
+            id: r.id,
+            bucket_id: r.bucket_id_camel.or(r.bucket_id_snake).unwrap_or_default(),
+            bucket_file: r.bucket_file_camel.or(r.bucket_file_snake).unwrap_or_default(),
+            thumbnail_type: r.thumbnail_type,
+            size: r.size,
+            max_width: r.max_width_camel.or(r.max_width_snake).unwrap_or_default(),
+            max_height: r.max_height_camel.or(r.max_height_snake).unwrap_or_default(),
+        }
+    }
 }
 
 /// Response of `POST /files/thumbnail` (og `Thumbnail`). We only need it to
@@ -342,8 +382,14 @@ pub struct FolderPathMeta {
     pub parent_uuid: Option<String>,
     #[serde(default)]
     pub bucket: Option<String>,
+    /// `EXISTS` / `TRASHED` / `DELETED`. The authoritative liveness field: og
+    /// stopped reading `deleted`/`removed`, which the API is deprecating.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Deprecated upstream; only consulted when `status` is absent.
     #[serde(default)]
     pub deleted: bool,
+    /// Deprecated upstream; only consulted when `status` is absent.
     #[serde(default)]
     pub removed: bool,
     #[serde(default)]
@@ -354,6 +400,18 @@ pub struct FolderPathMeta {
     pub creation_time: Option<String>,
     #[serde(default)]
     pub modification_time: Option<String>,
+}
+
+impl FolderPathMeta {
+    /// Whether the folder still exists (not trashed/deleted). Uses `status`
+    /// when the API sent one (og `DriveUtils.driveFolderMetaToItem`), falling
+    /// back to the deprecated `deleted`/`removed` flags otherwise.
+    pub fn is_live(&self) -> bool {
+        match self.status.as_deref() {
+            Some(s) if !s.is_empty() => s == "EXISTS",
+            _ => !(self.deleted || self.removed),
+        }
+    }
 }
 
 /// Another user's public keys (`GET /users/public-key/{email}`).
@@ -586,6 +644,45 @@ pub struct SharingRole {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn folder_path_meta_liveness_prefers_status() {
+        let parse = |j: &str| serde_json::from_str::<super::FolderPathMeta>(j).unwrap();
+        assert!(parse(r#"{"uuid":"a","status":"EXISTS","deleted":true}"#).is_live());
+        assert!(!parse(r#"{"uuid":"a","status":"TRASHED"}"#).is_live());
+        assert!(!parse(r#"{"uuid":"a","removed":true}"#).is_live());
+        assert!(parse(r#"{"uuid":"a"}"#).is_live());
+    }
+
+    #[test]
+    fn thumbnail_meta_accepts_snake_and_camel_case() {
+        let snake: super::ThumbnailMeta = serde_json::from_str(
+            r#"{"id":1,"bucket_id":"b","bucket_file":"f","type":"png","size":10,"max_width":300,"max_height":200}"#,
+        )
+        .unwrap();
+        let camel: super::ThumbnailMeta = serde_json::from_str(
+            r#"{"id":1,"fileId":0,"fileUuid":"u","bucketId":"b","bucketFile":"f","type":"png","size":10,"maxWidth":300,"maxHeight":200}"#,
+        )
+        .unwrap();
+        let both: super::ThumbnailMeta = serde_json::from_str(
+            r#"{"bucket_id":"b","bucketId":"b","bucket_file":"f","bucketFile":"f","max_width":300,"maxWidth":300,"maxHeight":200}"#,
+        )
+        .unwrap();
+        for t in [snake, camel, both] {
+            assert_eq!((t.bucket_id.as_str(), t.bucket_file.as_str()), ("b", "f"));
+            assert_eq!((t.max_width, t.max_height), (300, 200));
+        }
+    }
+
+    #[test]
+    fn v2_file_dto_parses_with_camel_case_thumbnails() {
+        let f: super::DriveFileData = serde_json::from_str(
+            r#"{"uuid":"u","plainName":"p","type":"png","size":"10","status":"EXISTS","thumbnails":[{"id":1,"fileId":0,"fileUuid":"u","type":"png","size":5,"bucketId":"b","bucketFile":"f","maxWidth":300,"maxHeight":300}]}"#,
+        )
+        .unwrap();
+        assert_eq!(f.thumbnails.len(), 1);
+        assert_eq!(f.thumbnails[0].bucket_file, "f");
+    }
+
     use super::*;
     use serde_json::json;
 
