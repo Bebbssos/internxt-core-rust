@@ -262,24 +262,29 @@ pub struct FileParentFolder {
     pub status: Option<String>,
 }
 
-/// A thumbnail as returned inside a folder-content file listing (`files[].thumbnails[]`
-/// of `/folders/content/{uuid}/files`; the `/meta` endpoint omits it). Enough to
-/// download it (bucket + network file id) and describe it.
+/// A thumbnail as returned inside a folder-content file listing (`files[].thumbnails[]`;
+/// the `/meta` endpoint omits it). Enough to download it (bucket + network file id)
+/// and describe it.
+///
+/// The old offset listing (`/folders/content/{uuid}/files`) answers in snake_case
+/// (`bucket_id`, `max_width`, ...); the cursor listing (`/folders/v2/content/...`,
+/// `ThumbnailDto`) answers in camelCase (`bucketId`, `maxWidth`, ...). Both are
+/// accepted.
 #[derive(Deserialize, Debug, Clone)]
 pub struct ThumbnailMeta {
     #[serde(default)]
     pub id: u64,
-    #[serde(rename = "bucket_id", default)]
+    #[serde(rename = "bucket_id", alias = "bucketId", default)]
     pub bucket_id: String,
-    #[serde(rename = "bucket_file", default)]
+    #[serde(rename = "bucket_file", alias = "bucketFile", default)]
     pub bucket_file: String,
     #[serde(rename = "type", default)]
     pub thumbnail_type: String,
     #[serde(default)]
     pub size: SizeField,
-    #[serde(rename = "max_width", default)]
+    #[serde(rename = "max_width", alias = "maxWidth", default)]
     pub max_width: u32,
-    #[serde(rename = "max_height", default)]
+    #[serde(rename = "max_height", alias = "maxHeight", default)]
     pub max_height: u32,
 }
 
@@ -342,8 +347,14 @@ pub struct FolderPathMeta {
     pub parent_uuid: Option<String>,
     #[serde(default)]
     pub bucket: Option<String>,
+    /// `EXISTS` / `TRASHED` / `DELETED`. The authoritative liveness field: og
+    /// stopped reading `deleted`/`removed`, which the API is deprecating.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Deprecated upstream; only consulted when `status` is absent.
     #[serde(default)]
     pub deleted: bool,
+    /// Deprecated upstream; only consulted when `status` is absent.
     #[serde(default)]
     pub removed: bool,
     #[serde(default)]
@@ -354,6 +365,18 @@ pub struct FolderPathMeta {
     pub creation_time: Option<String>,
     #[serde(default)]
     pub modification_time: Option<String>,
+}
+
+impl FolderPathMeta {
+    /// Whether the folder still exists (not trashed/deleted). Uses `status`
+    /// when the API sent one (og `DriveUtils.driveFolderMetaToItem`), falling
+    /// back to the deprecated `deleted`/`removed` flags otherwise.
+    pub fn is_live(&self) -> bool {
+        match self.status.as_deref() {
+            Some(s) if !s.is_empty() => s == "EXISTS",
+            _ => !(self.deleted || self.removed),
+        }
+    }
 }
 
 /// Another user's public keys (`GET /users/public-key/{email}`).
@@ -586,6 +609,31 @@ pub struct SharingRole {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn folder_path_meta_liveness_prefers_status() {
+        let parse = |j: &str| serde_json::from_str::<super::FolderPathMeta>(j).unwrap();
+        assert!(parse(r#"{"uuid":"a","status":"EXISTS","deleted":true}"#).is_live());
+        assert!(!parse(r#"{"uuid":"a","status":"TRASHED"}"#).is_live());
+        assert!(!parse(r#"{"uuid":"a","removed":true}"#).is_live());
+        assert!(parse(r#"{"uuid":"a"}"#).is_live());
+    }
+
+    #[test]
+    fn thumbnail_meta_accepts_snake_and_camel_case() {
+        let snake: super::ThumbnailMeta = serde_json::from_str(
+            r#"{"id":1,"bucket_id":"b","bucket_file":"f","type":"png","size":10,"max_width":300,"max_height":200}"#,
+        )
+        .unwrap();
+        let camel: super::ThumbnailMeta = serde_json::from_str(
+            r#"{"id":1,"fileId":0,"fileUuid":"u","bucketId":"b","bucketFile":"f","type":"png","size":10,"maxWidth":300,"maxHeight":200}"#,
+        )
+        .unwrap();
+        for t in [snake, camel] {
+            assert_eq!((t.bucket_id.as_str(), t.bucket_file.as_str()), ("b", "f"));
+            assert_eq!((t.max_width, t.max_height), (300, 200));
+        }
+    }
+
     use super::*;
     use serde_json::json;
 

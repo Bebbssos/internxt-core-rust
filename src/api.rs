@@ -21,6 +21,90 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// network client, which streams large bodies and must not be capped this way.
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Page size for the cursor-paginated listings (`/folders/v2/content/...`,
+/// `/files/sync`, `/folders/sync`). The API accepts 50–1000; og uses 1000
+/// (`PaginationUtils.MAX_PAGE_SIZE`).
+pub const CURSOR_PAGE_LIMIT: u32 = 1000;
+
+/// Page size for the remaining offset-paginated listings (workspace context).
+pub const OFFSET_PAGE_LIMIT: u32 = 50;
+
+/// First `updatedAt` of a full trash scan via the sync endpoints (og
+/// `TrashService.SCAN_FROM`, `new Date(0).toISOString()`).
+const TRASH_SCAN_FROM: &str = "1970-01-01T00:00:00.000Z";
+
+/// Where the next page of a listing starts. Personal-drive listings are
+/// cursor-paginated (an opaque `nextCursor`); workspace listings still only have
+/// offset endpoints. Callers treat it as opaque: pass back what
+/// [`ListingPage::next`] returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageCursor {
+    /// `nextCursor` from a cursor-paginated endpoint.
+    Cursor(String),
+    /// Offset into an offset-paginated endpoint.
+    Offset(u32),
+}
+
+/// One page of a folder or trash listing.
+#[derive(Debug, Clone, Default)]
+pub struct ListingPage {
+    /// The raw items (`FileDto` / `FolderDto` JSON), only `EXISTS` ones for
+    /// folder-content listings.
+    pub items: Vec<Value>,
+    /// Where the next page starts; `None` once the listing is exhausted.
+    pub next: Option<PageCursor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentKind {
+    Files,
+    Folders,
+}
+
+impl ContentKind {
+    fn key(self) -> &'static str {
+        match self {
+            ContentKind::Files => "files",
+            ContentKind::Folders => "folders",
+        }
+    }
+}
+
+/// Whether a listed item still exists. Items without a `status` count as live,
+/// matching [`DriveFileData::is_live`].
+fn item_is_live(item: &Value) -> bool {
+    !matches!(item.get("status").and_then(Value::as_str), Some(s) if !s.is_empty() && s != "EXISTS")
+}
+
+/// Pull `nextCursor` out of a cursor-paginated response. A missing, null or
+/// empty cursor ends the listing.
+fn next_cursor(page: &Value) -> Option<PageCursor> {
+    page.get("nextCursor")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())
+        .map(|c| PageCursor::Cursor(c.to_string()))
+}
+
+/// The items array of a listing response under `key`, falling back to
+/// `result` (the workspace endpoints' envelope).
+/// Render `pairs` as a `?k=v&...` query string, every value percent-encoded
+/// (cursors are opaque base64-ish tokens that may carry `+`, `/` or `=`).
+fn query_string(pairs: &[(&str, &str)]) -> String {
+    let parts: Vec<String> = pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={}", encode_segment(v)))
+        .collect();
+    format!("?{}", parts.join("&"))
+}
+
+fn page_items(page: &Value, key: &str) -> Vec<Value> {
+    page.get(key)
+        .or_else(|| page.get("result"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// Timeouts for [`DriveApi`]'s HTTP client.
 #[derive(Clone, Copy, Debug)]
 pub struct DriveTimeouts {
@@ -1349,6 +1433,10 @@ impl DriveApi {
 
     /// One page of subfolders (returns `.folders`/`.result`). Personal endpoint is
     /// `/folders/content/{uuid}/folders/`; workspace is `/workspaces/{id}/folders/{uuid}/folders/`.
+    #[deprecated(
+        since = "0.2.0",
+        note = "the personal offset endpoint is deprecated upstream; use `folder_subfolders_page` or `list_folder_subfolders`"
+    )]
     pub async fn get_folder_subfolders(
         &self,
         token: &str,
@@ -1374,6 +1462,10 @@ impl DriveApi {
 
     /// One page of files (returns `.files`/`.result`). Personal endpoint is
     /// `/folders/content/{uuid}/files/`; workspace is `/workspaces/{id}/folders/{uuid}/files/`.
+    #[deprecated(
+        since = "0.2.0",
+        note = "the personal offset endpoint is deprecated upstream; use `folder_subfiles_page` or `list_folder_subfiles`"
+    )]
     pub async fn get_folder_subfiles(
         &self,
         token: &str,
@@ -1395,6 +1487,143 @@ impl DriveApi {
             .send()
             .await?;
         Self::check(resp, "getFolderFiles").await
+    }
+
+    /// One page of a folder's subfolders. Start with `from = None`, then pass
+    /// back [`ListingPage::next`] until it is `None`.
+    ///
+    /// Personal drive: `GET /folders/v2/content/{uuid}/folders` (cursor, up to
+    /// [`CURSOR_PAGE_LIMIT`] per page, sorted by plainName, only `EXISTS` items),
+    /// as og's `getFolderFoldersByUuidWithCursor`. Workspace: the offset endpoint
+    /// `/workspaces/{id}/folders/{uuid}/folders/` (no cursor variant exists), with
+    /// non-`EXISTS` items dropped so both contexts return the same thing.
+    pub async fn folder_subfolders_page(
+        &self,
+        token: &str,
+        uuid: &str,
+        from: Option<&PageCursor>,
+    ) -> Result<ListingPage> {
+        self.folder_content_page(token, uuid, ContentKind::Folders, from)
+            .await
+    }
+
+    /// One page of a folder's files; see [`DriveApi::folder_subfolders_page`].
+    /// Personal drive: `GET /folders/v2/content/{uuid}/files` with
+    /// `withThumbnails=true`, so `thumbnails[]` stays populated as it was on the
+    /// old offset endpoint.
+    pub async fn folder_subfiles_page(
+        &self,
+        token: &str,
+        uuid: &str,
+        from: Option<&PageCursor>,
+    ) -> Result<ListingPage> {
+        self.folder_content_page(token, uuid, ContentKind::Files, from)
+            .await
+    }
+
+    /// Every subfolder of a folder (all pages of [`DriveApi::folder_subfolders_page`]).
+    pub async fn list_folder_subfolders(&self, token: &str, uuid: &str) -> Result<Vec<Value>> {
+        self.collect_content(token, uuid, ContentKind::Folders).await
+    }
+
+    /// Every file in a folder (all pages of [`DriveApi::folder_subfiles_page`]).
+    pub async fn list_folder_subfiles(&self, token: &str, uuid: &str) -> Result<Vec<Value>> {
+        self.collect_content(token, uuid, ContentKind::Files).await
+    }
+
+    async fn collect_content(&self, token: &str, uuid: &str, kind: ContentKind) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        let mut from: Option<PageCursor> = None;
+        loop {
+            let page = self
+                .folder_content_page(token, uuid, kind, from.as_ref())
+                .await?;
+            out.extend(page.items);
+            match page.next {
+                // A server that hands back the cursor it was given would loop forever.
+                Some(next) if Some(&next) == from.as_ref() => {
+                    return Err(anyhow!("folder listing did not advance (repeated cursor)"));
+                }
+                Some(next) => from = Some(next),
+                None => return Ok(out),
+            }
+        }
+    }
+
+    async fn folder_content_page(
+        &self,
+        token: &str,
+        uuid: &str,
+        kind: ContentKind,
+        from: Option<&PageCursor>,
+    ) -> Result<ListingPage> {
+        let key = kind.key();
+        let ctx = match kind {
+            ContentKind::Files => "getFolderFiles",
+            ContentKind::Folders => "getFolderFolders",
+        };
+        match &self.workspace {
+            Some((id, _)) => {
+                let offset = match from {
+                    None => 0,
+                    Some(PageCursor::Offset(o)) => *o,
+                    Some(PageCursor::Cursor(_)) => {
+                        return Err(anyhow!("workspace listings are offset-paginated, got a cursor"))
+                    }
+                };
+                let path = format!(
+                    "/workspaces/{id}/folders/{uuid}/{key}/?offset={offset}&limit={OFFSET_PAGE_LIMIT}"
+                );
+                let resp = self
+                    .client
+                    .get(self.url(&path))
+                    .headers(self.auth_headers(token)?)
+                    .send()
+                    .await?;
+                let page = Self::check(resp, ctx).await?;
+                let raw = page_items(&page, key);
+                let got = raw.len() as u32;
+                let next = (got >= OFFSET_PAGE_LIMIT).then(|| PageCursor::Offset(offset + got));
+                Ok(ListingPage {
+                    items: raw.into_iter().filter(item_is_live).collect(),
+                    next,
+                })
+            }
+            None => {
+                let cursor = match from {
+                    None => None,
+                    Some(PageCursor::Cursor(c)) => Some(c.as_str()),
+                    Some(PageCursor::Offset(_)) => {
+                        return Err(anyhow!("personal listings are cursor-paginated, got an offset"))
+                    }
+                };
+                let limit = CURSOR_PAGE_LIMIT.to_string();
+                let mut query: Vec<(&str, &str)> = vec![("limit", &limit), ("order", "ASC")];
+                if kind == ContentKind::Files {
+                    query.push(("withThumbnails", "true"));
+                }
+                if let Some(c) = cursor {
+                    query.push(("cursor", c));
+                }
+                let resp = self
+                    .client
+                    .get(self.url(&format!(
+                        "/folders/v2/content/{uuid}/{key}{}",
+                        query_string(&query)
+                    )))
+                    .headers(self.auth_headers(token)?)
+                    .send()
+                    .await?;
+                let page = Self::check(resp, ctx).await?;
+                Ok(ListingPage {
+                    items: page_items(&page, key)
+                        .into_iter()
+                        .filter(item_is_live)
+                        .collect(),
+                    next: next_cursor(&page),
+                })
+            }
+        }
     }
 
     /// Create a folder by parent uuid. Routes to `/workspaces/{id}/folders` when
@@ -1497,6 +1726,10 @@ impl DriveApi {
     /// One page of trash; `kind` is "files" or "folders". Personal uses
     /// `/storage/trash/paginated`; workspace uses `/workspaces/{id}/trash` with a
     /// singular `type` (`file`/`folder`).
+    #[deprecated(
+        since = "0.2.0",
+        note = "og moved trash listing to the cursor sync endpoints; use `trash_page` or `list_trash`"
+    )]
     pub async fn trash_paginated(&self, token: &str, kind: &str, offset: u32) -> Result<Value> {
         let path = match &self.workspace {
             Some((id, _)) => {
@@ -1514,6 +1747,96 @@ impl DriveApi {
             .send()
             .await?;
         Self::check(resp, "getTrashPaginated").await
+    }
+
+    /// One page of trashed `kind` items (`"files"` or `"folders"`). Start with
+    /// `from = None`, then pass back [`ListingPage::next`] until it is `None`.
+    ///
+    /// Personal drive: `GET /files/sync` / `GET /folders/sync` with
+    /// `status=TRASHED`, starting at `updatedAt=1970-01-01T00:00:00.000Z`, then
+    /// following `nextCursor` (og `TrashService.getTrashedFiles/Folders`, which
+    /// replaced `/storage/trash/paginated`). Workspace: the offset endpoint
+    /// `/workspaces/{id}/trash` (no cursor variant exists).
+    pub async fn trash_page(
+        &self,
+        token: &str,
+        kind: &str,
+        from: Option<&PageCursor>,
+    ) -> Result<ListingPage> {
+        let key = match kind {
+            "files" => "files",
+            "folders" => "folders",
+            other => return Err(anyhow!("unknown trash kind {other:?} (expected files or folders)")),
+        };
+        match &self.workspace {
+            Some((id, _)) => {
+                let offset = match from {
+                    None => 0,
+                    Some(PageCursor::Offset(o)) => *o,
+                    Some(PageCursor::Cursor(_)) => {
+                        return Err(anyhow!("workspace trash is offset-paginated, got a cursor"))
+                    }
+                };
+                let ws_type = if key == "folders" { "folder" } else { "file" };
+                let path = format!(
+                    "/workspaces/{id}/trash?offset={offset}&limit={OFFSET_PAGE_LIMIT}&type={ws_type}"
+                );
+                let resp = self
+                    .client
+                    .get(self.url(&path))
+                    .headers(self.auth_headers(token)?)
+                    .send()
+                    .await?;
+                let page = Self::check(resp, "getTrashPaginated").await?;
+                let items = page_items(&page, key);
+                let got = items.len() as u32;
+                // The workspace trash endpoint has been seen to return short
+                // pages mid-listing, so only an empty page ends it (as before).
+                let next = (got > 0).then(|| PageCursor::Offset(offset + got));
+                Ok(ListingPage { items, next })
+            }
+            None => {
+                let limit = CURSOR_PAGE_LIMIT.to_string();
+                let mut query: Vec<(&str, &str)> =
+                    vec![("status", "TRASHED"), ("limit", &limit)];
+                match from {
+                    None => query.push(("updatedAt", TRASH_SCAN_FROM)),
+                    Some(PageCursor::Cursor(c)) => query.push(("cursor", c)),
+                    Some(PageCursor::Offset(_)) => {
+                        return Err(anyhow!("personal trash is cursor-paginated, got an offset"))
+                    }
+                }
+                let resp = self
+                    .client
+                    .get(self.url(&format!("/{key}/sync{}", query_string(&query))))
+                    .headers(self.auth_headers(token)?)
+                    .send()
+                    .await?;
+                let page = Self::check(resp, "getTrashSync").await?;
+                Ok(ListingPage {
+                    items: page_items(&page, key),
+                    next: next_cursor(&page),
+                })
+            }
+        }
+    }
+
+    /// Every trashed `kind` item (`"files"` or `"folders"`): all pages of
+    /// [`DriveApi::trash_page`].
+    pub async fn list_trash(&self, token: &str, kind: &str) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        let mut from: Option<PageCursor> = None;
+        loop {
+            let page = self.trash_page(token, kind, from.as_ref()).await?;
+            out.extend(page.items);
+            match page.next {
+                Some(next) if Some(&next) == from.as_ref() => {
+                    return Err(anyhow!("trash listing did not advance (repeated cursor)"));
+                }
+                Some(next) => from = Some(next),
+                None => return Ok(out),
+            }
+        }
     }
 
     /// Empty the trash permanently. Personal: DELETE /storage/trash/all;
@@ -1622,7 +1945,148 @@ impl DriveApi {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_path, encode_segment};
+    use super::{encode_path, encode_segment, query_string, DriveApi, ListingPage, PageCursor};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    /// Serves `bodies` (all 200 JSON) on sequential connections and records each
+    /// request line (`GET /path?query HTTP/1.1`).
+    fn recording_server(bodies: Vec<&'static str>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            for body in bodies {
+                let Ok((mut stream, _)) = listener.accept() else { return };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf);
+                seen2.lock().unwrap().push(req.lines().next().unwrap_or_default().to_string());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn api_at(base: String, workspace: Option<(&str, &str)>) -> DriveApi {
+        DriveApi {
+            client: reqwest::Client::new(),
+            base,
+            workspace: workspace.map(|(a, b)| (a.to_string(), b.to_string())),
+        }
+    }
+
+    #[test]
+    fn query_string_percent_encodes_values() {
+        assert_eq!(
+            query_string(&[("limit", "1000"), ("cursor", "ab+c/d==")]),
+            "?limit=1000&cursor=ab%2Bc%2Fd%3D%3D"
+        );
+    }
+
+    #[tokio::test]
+    async fn personal_listing_follows_cursor_and_drops_non_exists() {
+        let (base, seen) = recording_server(vec![
+            r#"{"files":[{"uuid":"a","status":"EXISTS"},{"uuid":"t","status":"TRASHED"}],"nextCursor":"c+1"}"#,
+            r#"{"files":[{"uuid":"b","status":"EXISTS"}],"nextCursor":null}"#,
+        ]);
+        let api = api_at(base, None);
+        let items = api.list_folder_subfiles("tok", "parent").await.unwrap();
+        let uuids: Vec<_> = items.iter().map(|i| i["uuid"].as_str().unwrap()).collect();
+        assert_eq!(uuids, ["a", "b"]);
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen[0],
+            "GET /folders/v2/content/parent/files?limit=1000&order=ASC&withThumbnails=true HTTP/1.1"
+        );
+        assert_eq!(
+            seen[1],
+            "GET /folders/v2/content/parent/files?limit=1000&order=ASC&withThumbnails=true&cursor=c%2B1 HTTP/1.1"
+        );
+    }
+
+    #[tokio::test]
+    async fn personal_folder_page_has_no_thumbnail_flag() {
+        let (base, seen) = recording_server(vec![r#"{"folders":[],"nextCursor":null}"#]);
+        let page: ListingPage = api_at(base, None)
+            .folder_subfolders_page("tok", "p", None)
+            .await
+            .unwrap();
+        assert!(page.items.is_empty() && page.next.is_none());
+        assert_eq!(
+            seen.lock().unwrap()[0],
+            "GET /folders/v2/content/p/folders?limit=1000&order=ASC HTTP/1.1"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_listing_stays_offset_paginated() {
+        let full: String = format!(
+            r#"{{"result":[{}]}}"#,
+            (0..50)
+                .map(|i| format!(r#"{{"uuid":"f{i}","status":"EXISTS"}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let full: &'static str = Box::leak(full.into_boxed_str());
+        let (base, seen) = recording_server(vec![full, r#"{"result":[{"uuid":"last"}]}"#]);
+        let items = api_at(base, Some(("ws", "wstok")))
+            .list_folder_subfolders("tok", "p")
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 51);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0], "GET /workspaces/ws/folders/p/folders/?offset=0&limit=50 HTTP/1.1");
+        assert_eq!(seen[1], "GET /workspaces/ws/folders/p/folders/?offset=50&limit=50 HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn personal_trash_uses_sync_endpoint() {
+        let (base, seen) = recording_server(vec![
+            r#"{"folders":[{"uuid":"x","status":"TRASHED"}],"nextCursor":"n1"}"#,
+            r#"{"folders":[],"nextCursor":null}"#,
+        ]);
+        let items = api_at(base, None).list_trash("tok", "folders").await.unwrap();
+        assert_eq!(items.len(), 1);
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen[0],
+            "GET /folders/sync?status=TRASHED&limit=1000&updatedAt=1970-01-01T00%3A00%3A00.000Z HTTP/1.1"
+        );
+        assert_eq!(seen[1], "GET /folders/sync?status=TRASHED&limit=1000&cursor=n1 HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn repeated_cursor_is_an_error_not_a_hang() {
+        let (base, _) = recording_server(vec![
+            r#"{"files":[],"nextCursor":"same"}"#,
+            r#"{"files":[],"nextCursor":"same"}"#,
+        ]);
+        let err = api_at(base, None)
+            .list_folder_subfiles("tok", "p")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("did not advance"));
+    }
+
+    #[tokio::test]
+    async fn trash_rejects_unknown_kind() {
+        let api = api_at("http://127.0.0.1:9".into(), None);
+        assert!(api.trash_page("tok", "items", None).await.is_err());
+        let _ = PageCursor::Offset(0);
+    }
     use crate::models::{SearchFilters, SearchResult};
 
     #[test]
