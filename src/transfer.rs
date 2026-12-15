@@ -458,6 +458,7 @@ async fn find_existing_folder(
     name: &str,
 ) -> Result<Option<String>> {
     let mut from: Option<crate::api::PageCursor> = None;
+    let mut guard = crate::api::PageGuard::default();
     loop {
         let page = api
             .folder_subfolders_page(token, parent_uuid, from.as_ref())
@@ -472,8 +473,11 @@ async fn find_existing_folder(
             }
         }
         match page.next {
-            Some(next) if Some(&next) != from.as_ref() => from = Some(next),
-            _ => return Ok(None),
+            Some(next) => {
+                guard.advance("subfolder lookup", &next)?;
+                from = Some(next);
+            }
+            None => return Ok(None),
         }
     }
 }

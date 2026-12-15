@@ -37,7 +37,7 @@ const TRASH_SCAN_FROM: &str = "1970-01-01T00:00:00.000Z";
 /// cursor-paginated (an opaque `nextCursor`); workspace listings still only have
 /// offset endpoints. Callers treat it as opaque: pass back what
 /// [`ListingPage::next`] returned.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PageCursor {
     /// `nextCursor` from a cursor-paginated endpoint.
     Cursor(String),
@@ -76,17 +76,48 @@ fn item_is_live(item: &Value) -> bool {
     !matches!(item.get("status").and_then(Value::as_str), Some(s) if !s.is_empty() && s != "EXISTS")
 }
 
-/// Pull `nextCursor` out of a cursor-paginated response. A missing, null or
-/// empty cursor ends the listing.
-fn next_cursor(page: &Value) -> Option<PageCursor> {
-    page.get("nextCursor")
-        .and_then(Value::as_str)
-        .filter(|c| !c.is_empty())
-        .map(|c| PageCursor::Cursor(c.to_string()))
+/// Guards a paging loop against a server that never ends it: every
+/// continuation must be new, so a repeated cursor (immediately, or after a
+/// cycle like A→B→A) is an error instead of an endless loop.
+#[derive(Debug, Default)]
+pub struct PageGuard {
+    seen: std::collections::HashSet<PageCursor>,
 }
 
-/// The items array of a listing response under `key`, falling back to
-/// `result` (the workspace endpoints' envelope).
+impl PageGuard {
+    /// Record `next` before fetching it. `what` names the listing in the error.
+    pub fn advance(&mut self, what: &str, next: &PageCursor) -> Result<()> {
+        if self.seen.insert(next.clone()) {
+            Ok(())
+        } else {
+            Err(anyhow!("{what} did not advance (repeated page cursor)"))
+        }
+    }
+}
+
+/// Pull `nextCursor` out of a cursor-paginated response. Missing, null or
+/// empty ends the listing (og `page.nextCursor ?? undefined`); any other
+/// non-string value is an unusable page, not a silent end.
+fn next_cursor(page: &Value) -> Result<Option<PageCursor>> {
+    match page.get("nextCursor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(c)) if c.is_empty() => Ok(None),
+        Some(Value::String(c)) => Ok(Some(PageCursor::Cursor(c.clone()))),
+        Some(other) => Err(anyhow!("unusable page from the API: nextCursor is {other}")),
+    }
+}
+
+/// The items array of a cursor-paginated response under `key`. A missing or
+/// non-array value is an error (og `PaginationUtils.fetchAllPages` throws
+/// "Unusable page received from the API"): treating it as empty would make
+/// callers believe a folder is empty or a listing complete.
+fn cursor_page_items(page: &Value, key: &str) -> Result<Vec<Value>> {
+    page.get(key)
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| anyhow!("unusable page from the API: no `{key}` array"))
+}
+
 /// Render `pairs` as a `?k=v&...` query string, every value percent-encoded
 /// (cursors are opaque base64-ish tokens that may carry `+`, `/` or `=`).
 fn query_string(pairs: &[(&str, &str)]) -> String {
@@ -97,6 +128,8 @@ fn query_string(pairs: &[(&str, &str)]) -> String {
     format!("?{}", parts.join("&"))
 }
 
+/// The items array of an offset-paginated (workspace) response under `key`,
+/// falling back to `result`, the workspace endpoints' envelope.
 fn page_items(page: &Value, key: &str) -> Vec<Value> {
     page.get(key)
         .or_else(|| page.get("result"))
@@ -1534,17 +1567,17 @@ impl DriveApi {
     async fn collect_content(&self, token: &str, uuid: &str, kind: ContentKind) -> Result<Vec<Value>> {
         let mut out = Vec::new();
         let mut from: Option<PageCursor> = None;
+        let mut guard = PageGuard::default();
         loop {
             let page = self
                 .folder_content_page(token, uuid, kind, from.as_ref())
                 .await?;
             out.extend(page.items);
             match page.next {
-                // A server that hands back the cursor it was given would loop forever.
-                Some(next) if Some(&next) == from.as_ref() => {
-                    return Err(anyhow!("folder listing did not advance (repeated cursor)"));
+                Some(next) => {
+                    guard.advance("folder listing", &next)?;
+                    from = Some(next);
                 }
-                Some(next) => from = Some(next),
                 None => return Ok(out),
             }
         }
@@ -1616,11 +1649,11 @@ impl DriveApi {
                     .await?;
                 let page = Self::check(resp, ctx).await?;
                 Ok(ListingPage {
-                    items: page_items(&page, key)
+                    items: cursor_page_items(&page, key)?
                         .into_iter()
                         .filter(item_is_live)
                         .collect(),
-                    next: next_cursor(&page),
+                    next: next_cursor(&page)?,
                 })
             }
         }
@@ -1814,8 +1847,8 @@ impl DriveApi {
                     .await?;
                 let page = Self::check(resp, "getTrashSync").await?;
                 Ok(ListingPage {
-                    items: page_items(&page, key),
-                    next: next_cursor(&page),
+                    items: cursor_page_items(&page, key)?,
+                    next: next_cursor(&page)?,
                 })
             }
         }
@@ -1826,14 +1859,15 @@ impl DriveApi {
     pub async fn list_trash(&self, token: &str, kind: &str) -> Result<Vec<Value>> {
         let mut out = Vec::new();
         let mut from: Option<PageCursor> = None;
+        let mut guard = PageGuard::default();
         loop {
             let page = self.trash_page(token, kind, from.as_ref()).await?;
             out.extend(page.items);
             match page.next {
-                Some(next) if Some(&next) == from.as_ref() => {
-                    return Err(anyhow!("trash listing did not advance (repeated cursor)"));
+                Some(next) => {
+                    guard.advance("trash listing", &next)?;
+                    from = Some(next);
                 }
-                Some(next) => from = Some(next),
                 None => return Ok(out),
             }
         }
@@ -1982,7 +2016,7 @@ mod tests {
 
     fn api_at(base: String, workspace: Option<(&str, &str)>) -> DriveApi {
         DriveApi {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
             base,
             workspace: workspace.map(|(a, b)| (a.to_string(), b.to_string())),
         }
@@ -2085,7 +2119,74 @@ mod tests {
     async fn trash_rejects_unknown_kind() {
         let api = api_at("http://127.0.0.1:9".into(), None);
         assert!(api.trash_page("tok", "items", None).await.is_err());
-        let _ = PageCursor::Offset(0);
+    }
+
+    #[tokio::test]
+    async fn cursor_cycle_is_an_error() {
+        let (base, _) = recording_server(vec![
+            r#"{"files":[],"nextCursor":"A"}"#,
+            r#"{"files":[],"nextCursor":"B"}"#,
+            r#"{"files":[],"nextCursor":"A"}"#,
+        ]);
+        let err = api_at(base, None)
+            .list_folder_subfiles("tok", "p")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("did not advance"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn malformed_cursor_page_is_an_error_not_empty() {
+        for body in [
+            r#"{"result":[]}"#,
+            r#"{"files":null,"nextCursor":null}"#,
+            r#"{"files":[],"nextCursor":42}"#,
+        ] {
+            let (base, _) = recording_server(vec![body]);
+            let err = api_at(base, None)
+                .list_folder_subfiles("tok", "p")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("unusable page"), "{body}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn personal_file_trash_uses_files_sync() {
+        let (base, seen) = recording_server(vec![r#"{"files":[{"uuid":"f"}],"nextCursor":""}"#]);
+        let items = api_at(base, None).list_trash("tok", "files").await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(seen.lock().unwrap()[0].starts_with("GET /files/sync?status=TRASHED&limit=1000&updatedAt="));
+    }
+
+    #[tokio::test]
+    async fn workspace_trash_pages_until_empty() {
+        let (base, seen) = recording_server(vec![
+            r#"{"result":[{"uuid":"a"},{"uuid":"b"}]}"#,
+            r#"{"result":[]}"#,
+        ]);
+        let items = api_at(base, Some(("ws", "wstok")))
+            .list_trash("tok", "files")
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0], "GET /workspaces/ws/trash?offset=0&limit=50&type=file HTTP/1.1");
+        assert_eq!(seen[1], "GET /workspaces/ws/trash?offset=2&limit=50&type=file HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn mismatched_page_cursor_kind_is_rejected() {
+        let api = api_at("http://127.0.0.1:9".into(), None);
+        assert!(api
+            .folder_subfiles_page("tok", "p", Some(&PageCursor::Offset(50)))
+            .await
+            .is_err());
+        let ws = api_at("http://127.0.0.1:9".into(), Some(("ws", "t")));
+        assert!(ws
+            .folder_subfiles_page("tok", "p", Some(&PageCursor::Cursor("c".into())))
+            .await
+            .is_err());
     }
     use crate::models::{SearchFilters, SearchResult};
 
