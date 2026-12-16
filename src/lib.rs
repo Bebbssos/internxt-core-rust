@@ -21,6 +21,7 @@ pub mod auth;
 pub mod config;
 pub mod crypto;
 pub mod error;
+mod http;
 pub mod models;
 pub mod network;
 pub mod progress;

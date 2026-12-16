@@ -14,6 +14,7 @@ use std::time::Duration;
 use crate::config;
 use crate::crypto;
 use crate::error::ApiError;
+use crate::http::SendRetry;
 use crate::models::{DownloadLinksResponse, FinishUploadResponse, StartUploadResponse};
 
 /// Connecting to a reachable host should be fast; anything slower almost
@@ -86,13 +87,13 @@ impl NetworkApi {
         let token = format!("{bridge_user}:{password}");
         let encoded = B64.encode(token.as_bytes());
 
-        let mut builder = Client::builder().connect_timeout(timeouts.connect);
+        let mut builder = config::http_client_builder().connect_timeout(timeouts.connect);
         if let Some(read) = timeouts.read {
             builder = builder.read_timeout(read);
         }
         let client = builder.build().unwrap_or_default();
 
-        let upload_client = Client::builder()
+        let upload_client = config::http_client_builder()
             .connect_timeout(timeouts.connect)
             .build()
             .unwrap_or_default();
@@ -138,7 +139,7 @@ impl NetworkApi {
             .post(url)
             .headers(self.headers())
             .json(&body)
-            .send()
+            .send_retry()
             .await?;
         let (status, text) = (resp.status(), resp.text().await.unwrap_or_default());
         if !status.is_success() {
@@ -158,7 +159,7 @@ impl NetworkApi {
             .header(CONTENT_TYPE, "application/octet-stream")
             .header(CONTENT_LENGTH, len)
             .body(Body::wrap_stream(stream))
-            .send()
+            .send_retry()
             .await?;
         if !resp.status().is_success() {
             return Err(ApiError::from_response("uploadFile", resp).await.into());
@@ -174,7 +175,7 @@ impl NetworkApi {
             .put(url)
             .header(CONTENT_LENGTH, len)
             .body(body)
-            .send()
+            .send_retry()
             .await?;
         if !resp.status().is_success() {
             return Err(ApiError::from_response("uploadPart", resp).await.into());
@@ -238,7 +239,7 @@ impl NetworkApi {
             .post(url)
             .headers(self.headers())
             .json(&body)
-            .send()
+            .send_retry()
             .await?;
         let (status, text) = (resp.status(), resp.text().await.unwrap_or_default());
         if !status.is_success() {
@@ -255,7 +256,7 @@ impl NetworkApi {
         let url = format!("{}/buckets/{}/files/{}/info", self.base, bucket, file_id);
         let mut headers = self.headers();
         headers.insert("x-api-version", HeaderValue::from_static("2"));
-        let resp = self.client.get(url).headers(headers).send().await?;
+        let resp = self.client.get(url).headers(headers).send_retry().await?;
         let (status, text) = (resp.status(), resp.text().await.unwrap_or_default());
         if !status.is_success() {
             return Err(ApiError::new("getDownloadLinks", status, text).into());
@@ -265,7 +266,7 @@ impl NetworkApi {
 
     /// GET a shard url, returns the streaming response for chunked decrypt-to-disk.
     pub async fn download_shard_stream(&self, url: &str) -> Result<Response> {
-        let resp = self.client.get(url).send().await?;
+        let resp = self.client.get(url).send_retry().await?;
         if !resp.status().is_success() {
             // The body is left unread here: a stalled shard GET must not turn
             // the error path into a second wait. The status is what callers act on.
@@ -287,7 +288,7 @@ impl NetworkApi {
             .client
             .get(url)
             .header("Range", format!("bytes={start}-{end}"))
-            .send()
+            .send_retry()
             .await?;
         if !resp.status().is_success() {
             return Err(ApiError::new("downloadShard range", resp.status(), "").into());

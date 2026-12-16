@@ -124,3 +124,97 @@ pub fn client_version() -> String {
         .cloned()
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
 }
+
+static USER_AGENT: OnceLock<String> = OnceLock::new();
+
+/// Set the `User-Agent` sent on every HTTP request (Drive API, network/bridge,
+/// VPN). Call once at startup, before any API/network use; only the first call
+/// per process takes effect. Like [`set_client_identity`], core reads no env
+/// here — the front-end decides any override policy.
+///
+/// Without one, [`user_agent`] falls back to `<client_name>/<client_version>`.
+///
+/// Returns `false` (and changes nothing) when a User-Agent was already set,
+/// or for a value that isn't a valid HTTP header value (e.g. one containing a
+/// newline): an invalid User-Agent would
+/// make the client builder fail, which used to fall back to a bare client with
+/// no User-Agent (the Cloudflare 403 again) and no timeouts.
+pub fn set_user_agent(user_agent: impl Into<String>) -> bool {
+    let ua = user_agent.into();
+    if !valid_header_value(&ua) {
+        return false;
+    }
+    USER_AGENT.set(ua).is_ok()
+}
+
+fn valid_header_value(s: &str) -> bool {
+    !s.trim().is_empty() && reqwest::header::HeaderValue::from_str(s).is_ok()
+}
+
+/// Value of the `User-Agent` header. Defaults to
+/// `<client_name>/<client_version>` (e.g. `internxt-cli-rust/0.3.1`); embedders
+/// override via [`set_user_agent`].
+///
+/// A User-Agent is required: Internxt's Cloudflare WAF answers requests that
+/// carry none with `403 Sorry, you have been blocked` (seen on
+/// `POST /drive/auth/login`, 2026-12), and reqwest sends none by default.
+pub fn user_agent() -> String {
+    if let Some(ua) = USER_AGENT.get() {
+        return ua.clone();
+    }
+    let derived = format!("{}/{}", client_name(), client_version());
+    // The client name/version are env-overridable; never let a bad override
+    // produce a header value the client builder rejects.
+    if valid_header_value(&derived) {
+        derived
+    } else {
+        format!("internxt-core/{}", env!("CARGO_PKG_VERSION"))
+    }
+}
+
+/// A [`reqwest::ClientBuilder`] preset with the configured [`user_agent`].
+/// Every HTTP client core builds starts from this, so none goes out without a
+/// User-Agent.
+pub fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().user_agent(user_agent())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// Every core HTTP client starts from `http_client_builder`, so a request
+    /// from it must carry a User-Agent (Cloudflare blocks requests without one).
+    #[tokio::test]
+    async fn http_client_builder_sends_a_user_agent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            String::from_utf8_lossy(&buf).to_ascii_lowercase()
+        });
+        let client = super::http_client_builder().no_proxy().build().unwrap();
+        client.get(format!("http://{addr}/")).send().await.unwrap();
+        let req = server.join().unwrap();
+        let expected = format!("user-agent: {}", super::user_agent()).to_ascii_lowercase();
+        assert!(req.contains(&expected), "no user-agent in request:\n{req}");
+        assert!(!super::user_agent().is_empty());
+    }
+
+    #[test]
+    fn rejects_a_user_agent_that_is_not_a_header_value() {
+        assert!(!super::set_user_agent("bad\nagent"));
+        assert!(!super::set_user_agent("   "));
+        assert!(!super::user_agent().contains('\n'));
+    }
+}
