@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use crate::config;
 use crate::error::ApiError;
+use crate::http::SendRetry;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -147,7 +148,7 @@ impl Default for VpnApi {
 
 impl VpnApi {
     pub fn new() -> Self {
-        let client = Client::builder()
+        let client = config::http_client_builder()
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .timeout(DEFAULT_REQUEST_TIMEOUT)
             .build()
@@ -179,7 +180,7 @@ impl VpnApi {
     /// reuses that session token instead — but an embedder without a Drive
     /// account can still get online with it.
     pub async fn anonymous_token(&self) -> Result<String> {
-        let resp = self.client.get(self.url("/users/anonymous/token")).send().await?;
+        let resp = self.client.get(self.url("/users/anonymous/token")).send_retry().await?;
         let v = Self::check(resp, "vpn anonymousToken").await?;
         v["token"].as_str().map(str::to_string).ok_or_else(|| anyhow!("no token in response: {v}"))
     }
@@ -195,7 +196,7 @@ impl VpnApi {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
         headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {token}"))?);
-        let resp = self.client.get(self.url("/users")).headers(headers).send().await?;
+        let resp = self.client.get(self.url("/users")).headers(headers).send_retry().await?;
         let v = Self::check(resp, "vpn availableLocations").await?;
         let zones = v["zones"].as_array().ok_or_else(|| anyhow!("no zones in response: {v}"))?;
         Ok(zones.iter().filter_map(|z| z.as_str()).filter_map(|code| VpnLocation::from_str(code).ok()).collect())

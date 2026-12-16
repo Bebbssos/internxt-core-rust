@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::config;
 use crate::error::ApiError;
+use crate::http::SendRetry;
 use crate::models::{Credentials, DriveFileData, FileLimits, FileVersion, FolderPathMeta, FolderStats, FolderTree, SearchFilters, SearchResult, SharingRole, UserPublicKeyResponse};
 
 /// Connecting to a reachable API host should be fast; anything slower almost
@@ -216,7 +217,7 @@ impl DriveApi {
     /// Same as [`Self::new`], with caller-adjustable timeouts (e.g. so
     /// `internxt-cli-rust` can widen them via a flag/env var).
     pub fn with_timeouts(timeouts: DriveTimeouts) -> Self {
-        let client = Client::builder()
+        let client = config::http_client_builder()
             .connect_timeout(timeouts.connect)
             .timeout(timeouts.request)
             .build()
@@ -292,7 +293,7 @@ impl DriveApi {
             .post(self.url("/auth/login"))
             .headers(base_headers())
             .json(&json!({ "email": email }))
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "securityDetails").await?;
         let skey = v["sKey"]
@@ -320,7 +321,7 @@ impl DriveApi {
             .post(self.url("/auth/login/access"))
             .headers(base_headers())
             .json(&body)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "loginAccess").await
     }
@@ -349,7 +350,7 @@ impl DriveApi {
             .client
             .get(self.url("/users/refresh"))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "refreshUserCredentials").await
     }
@@ -361,7 +362,7 @@ impl DriveApi {
             .client
             .get(self.url("/users/usage"))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "spaceUsage").await?;
         Ok(serde_json::from_value(v)?)
@@ -374,7 +375,7 @@ impl DriveApi {
             .client
             .get(self.url("/users/limit"))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "spaceLimit").await?;
         Ok(v.get("maxSpaceBytes").and_then(|m| m.as_u64()).unwrap_or(0))
@@ -396,7 +397,7 @@ impl DriveApi {
             .client
             .get(self.url("/files/limits"))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "getFileLimits").await?;
         Ok(serde_json::from_value(v)?)
@@ -410,7 +411,7 @@ impl DriveApi {
         let url = format!("{}/products/tier", config::payments_api_url());
         let mut headers = base_headers();
         headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {token}"))?);
-        let resp = self.client.get(url).headers(headers).send().await?;
+        let resp = self.client.get(url).headers(headers).send_retry().await?;
         let v = Self::check(resp, "userTier").await?;
         Ok(v.get("label")
             .and_then(|l| l.as_str())
@@ -425,7 +426,7 @@ impl DriveApi {
         let url = format!("{}/subscriptions", config::payments_api_url());
         let mut headers = base_headers();
         headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {token}"))?);
-        let resp = self.client.get(url).headers(headers).send().await?;
+        let resp = self.client.get(url).headers(headers).send_retry().await?;
         let v = Self::check(resp, "userSubscription").await?;
         Ok(v.get("type").and_then(|t| t.as_str()).map(|s| s.to_string()))
     }
@@ -436,7 +437,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/files/{uuid}/meta")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "getFileMeta").await?;
         Ok(serde_json::from_value(v)?)
@@ -449,7 +450,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/files/{uuid}/meta")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getFileMeta").await
     }
@@ -474,7 +475,7 @@ impl DriveApi {
             .client
             .get(self.meta_by_path_url("files", path))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "getFileByPath").await?;
         Ok(serde_json::from_value(v)?)
@@ -491,7 +492,7 @@ impl DriveApi {
             .client
             .get(self.meta_by_path_url("folders", path))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "getFolderByPath").await?;
         Ok(serde_json::from_value(v)?)
@@ -516,7 +517,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/users/public-key/{}", encode_path(email))))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "getUserPublicKey").await?;
         Ok(serde_json::from_value(v)?)
@@ -551,7 +552,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/files/{uuid}/versions")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "getFileVersions").await?;
         Ok(serde_json::from_value(v)?)
@@ -572,7 +573,7 @@ impl DriveApi {
             .client
             .delete(self.url(&format!("/files/{uuid}/versions/{version_id}")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "deleteFileVersion").await?;
         Ok(())
@@ -596,7 +597,7 @@ impl DriveApi {
             .post(self.url(&format!("/files/{uuid}/versions/{version_id}/restore")))
             .headers(self.auth_headers(token)?)
             .json(&json!({}))
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "restoreFileVersion").await?;
         Ok(serde_json::from_value(v)?)
@@ -621,7 +622,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/folders/{uuid}/tree")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "getFolderTree").await?;
         // The subtree is wrapped: `{ "tree": { ... } }`.
@@ -643,7 +644,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/folders/{uuid}/stats")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "getFolderStats").await?;
         Ok(serde_json::from_value(v)?)
@@ -675,7 +676,7 @@ impl DriveApi {
             .post(self.url(&format!("/folders/content/{folder_uuid}/files/existence")))
             .headers(self.auth_headers(token)?)
             .json(&json!({ "files": payload }))
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "checkDuplicateFiles").await?;
         let list = v
@@ -703,7 +704,7 @@ impl DriveApi {
             .post(self.url(&format!("/folders/content/{folder_uuid}/folders/existence")))
             .headers(self.auth_headers(token)?)
             .json(&json!({ "plainNames": names }))
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "checkDuplicateFolders").await?;
         Ok(v.get("existentFolders")
@@ -726,7 +727,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/files/recents?limit={limit}")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "getRecentFiles").await?;
         Ok(serde_json::from_value(v)?)
@@ -740,7 +741,7 @@ impl DriveApi {
             .client
             .get(self.url("/users/me/upload-status"))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "hasUploadedFiles").await?;
         Ok(v.get("hasUploadedFiles")
@@ -776,7 +777,7 @@ impl DriveApi {
             .post(self.url(&path))
             .headers(self.auth_headers(token)?)
             .json(filters)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "globalSearch").await?;
         let list = v
@@ -799,7 +800,7 @@ impl DriveApi {
             .put(self.url(&format!("/favorites/{item_type}/{uuid}")))
             .headers(self.auth_headers(token)?)
             .json(&json!({}))
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "markFavorite").await?;
         Ok(v.get("favorited").and_then(|f| f.as_bool()).unwrap_or(true))
@@ -814,7 +815,7 @@ impl DriveApi {
             .client
             .delete(self.url(&format!("/favorites/{item_type}/{uuid}")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "unmarkFavorite").await?;
         Ok(v.get("favorited").and_then(|f| f.as_bool()).unwrap_or(false))
@@ -849,7 +850,7 @@ impl DriveApi {
             .client
             .get(self.url(&path))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "getFavorites").await?;
         Ok(v.as_array().cloned().unwrap_or_default())
@@ -883,7 +884,7 @@ impl DriveApi {
             .client
             .get(self.url(&path))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getFolderAncestors").await
     }
@@ -940,7 +941,7 @@ impl DriveApi {
             .post(self.url(&path))
             .headers(self.auth_headers(token)?)
             .json(&body)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "createFileEntry").await?;
         Ok(serde_json::from_value(v)?)
@@ -962,7 +963,7 @@ impl DriveApi {
             .put(self.url(&format!("/files/{uuid}")))
             .headers(self.auth_headers(token)?)
             .json(&json!({ "fileId": file_id, "size": size }))
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "replaceFile").await?;
         Ok(serde_json::from_value(v)?)
@@ -1006,19 +1007,33 @@ impl DriveApi {
         }
         self.trash_items(token, json!([{ "uuid": uuid, "type": "file" }]))
             .await?;
-        let created = self
-            .create_file_entry(
-                token,
-                plain_name,
-                file_type,
-                size,
-                folder_uuid,
-                file_id,
-                bucket,
-                creation_time,
-                modification_time,
-            )
-            .await;
+        // The trashed original can keep holding its name for a moment after
+        // the trash call returns (Internxt applies it asynchronously), so the
+        // create may answer 409 "already exists". Wait and retry before giving up.
+        let mut created;
+        let mut delays = EMPTY_RECREATE_RETRY_MS.iter();
+        loop {
+            created = self
+                .create_file_entry(
+                    token,
+                    plain_name,
+                    file_type,
+                    size,
+                    folder_uuid,
+                    file_id,
+                    bucket,
+                    creation_time,
+                    modification_time,
+                )
+                .await;
+            let conflict = matches!(&created, Err(e) if api_status(e) == Some(409));
+            match delays.next() {
+                Some(ms) if conflict => {
+                    tokio::time::sleep(Duration::from_millis(*ms)).await;
+                }
+                _ => break,
+            }
+        }
         match created {
             Ok(created) => Ok(created),
             Err(e) => match self.move_file(token, uuid, folder_uuid).await {
@@ -1063,7 +1078,7 @@ impl DriveApi {
             .post(self.url("/files/thumbnail"))
             .headers(self.auth_headers(token)?)
             .json(&body)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "createThumbnailEntry").await?;
         Ok(serde_json::from_value(v)?)
@@ -1075,7 +1090,7 @@ impl DriveApi {
             .client
             .get(self.url("/workspaces/"))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getWorkspaces").await
     }
@@ -1086,7 +1101,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/workspaces/{workspace_id}/credentials")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getWorkspaceCredentials").await
     }
@@ -1123,7 +1138,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/workspaces/{workspace_id}")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getWorkspace").await
     }
@@ -1135,7 +1150,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/workspaces/{workspace_id}/members")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getWorkspaceMembers").await
     }
@@ -1147,7 +1162,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/workspaces/{workspace_id}/teams")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getWorkspaceTeams").await
     }
@@ -1159,7 +1174,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/workspaces/{workspace_id}/usage")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getWorkspaceUsage").await
     }
@@ -1175,7 +1190,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/workspaces/{workspace_id}/usage/member")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getWorkspaceMemberUsage").await
     }
@@ -1187,7 +1202,7 @@ impl DriveApi {
             .client
             .get(self.url("/workspaces/pending-setup"))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getPendingSetupWorkspaces").await
     }
@@ -1209,7 +1224,7 @@ impl DriveApi {
                 "/workspaces/invitations?limit={limit}&offset={offset}"
             )))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getWorkspaceInvitations").await
     }
@@ -1237,7 +1252,7 @@ impl DriveApi {
             .client
             .get(self.url("/sharings/roles"))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "getSharingRoles").await?;
         Ok(serde_json::from_value(v)?)
@@ -1250,7 +1265,7 @@ impl DriveApi {
             .client
             .get(self.url("/storage/share/domains"))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         let v = Self::check(resp, "getShareDomains").await?;
         Ok(v.get("list")
@@ -1304,7 +1319,7 @@ impl DriveApi {
                 encode_path(order_by)
             )))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getSharings").await
     }
@@ -1323,7 +1338,7 @@ impl DriveApi {
                 "/sharings/shared-with-me/folders?page={page}&perPage={per_page}"
             )))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getSharedWithMeFolders").await
     }
@@ -1342,7 +1357,7 @@ impl DriveApi {
                 "/sharings/shared-by-me/folders?page={page}&perPage={per_page}"
             )))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getSharedByMeFolders").await
     }
@@ -1360,7 +1375,7 @@ impl DriveApi {
                 "/sharings/invites?limit={limit}&offset={offset}"
             )))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getSharingInvites").await
     }
@@ -1379,7 +1394,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/sharings/{item_type}/{item_id}/info")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getItemSharingInfo").await
     }
@@ -1397,7 +1412,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/sharings/{item_type}/{item_id}/type")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getItemSharingType").await
     }
@@ -1415,7 +1430,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/sharings/{item_type}/{item_id}/invites")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getItemSharingInvites").await
     }
@@ -1435,7 +1450,7 @@ impl DriveApi {
             .client
             .delete(self.url(&format!("/sharings/{item_type}/{item_id}")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "stopSharing").await?;
         Ok(())
@@ -1447,7 +1462,7 @@ impl DriveApi {
             .client
             .get(self.url("/auth/logout"))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "logout").await?;
         Ok(())
@@ -1459,7 +1474,7 @@ impl DriveApi {
             .client
             .get(self.url(&format!("/folders/{uuid}/meta")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getFolderMeta").await
     }
@@ -1488,7 +1503,7 @@ impl DriveApi {
             .client
             .get(self.url(&path))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getFolderFolders").await
     }
@@ -1517,7 +1532,7 @@ impl DriveApi {
             .client
             .get(self.url(&path))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getFolderFiles").await
     }
@@ -1611,7 +1626,7 @@ impl DriveApi {
                     .client
                     .get(self.url(&path))
                     .headers(self.auth_headers(token)?)
-                    .send()
+                    .send_retry()
                     .await?;
                 let page = Self::check(resp, ctx).await?;
                 let raw = page_items(&page, key);
@@ -1645,7 +1660,7 @@ impl DriveApi {
                         query_string(&query)
                     )))
                     .headers(self.auth_headers(token)?)
-                    .send()
+                    .send_retry()
                     .await?;
                 let page = Self::check(resp, ctx).await?;
                 Ok(ListingPage {
@@ -1682,7 +1697,7 @@ impl DriveApi {
             .post(self.url(&path))
             .headers(self.auth_headers(token)?)
             .json(&body)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "createFolder").await
     }
@@ -1694,7 +1709,7 @@ impl DriveApi {
             .patch(self.url(&format!("/folders/{uuid}")))
             .headers(self.auth_headers(token)?)
             .json(&json!({ "destinationFolder": destination }))
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "moveFolder").await
     }
@@ -1706,7 +1721,7 @@ impl DriveApi {
             .patch(self.url(&format!("/files/{uuid}")))
             .headers(self.auth_headers(token)?)
             .json(&json!({ "destinationFolder": destination }))
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "moveFile").await
     }
@@ -1718,7 +1733,7 @@ impl DriveApi {
             .put(self.url(&format!("/folders/{uuid}/meta")))
             .headers(self.auth_headers(token)?)
             .json(&json!({ "plainName": plain_name }))
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "renameFolder").await?;
         Ok(())
@@ -1737,7 +1752,7 @@ impl DriveApi {
             .put(self.url(&format!("/files/{uuid}/meta")))
             .headers(self.auth_headers(token)?)
             .json(&json!({ "plainName": plain_name, "type": file_type }))
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "renameFile").await?;
         Ok(())
@@ -1750,7 +1765,7 @@ impl DriveApi {
             .post(self.url("/storage/trash/add"))
             .headers(self.auth_headers(token)?)
             .json(&json!({ "items": items }))
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "trashItems").await?;
         Ok(())
@@ -1777,7 +1792,7 @@ impl DriveApi {
             .client
             .get(self.url(&path))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getTrashPaginated").await
     }
@@ -1818,7 +1833,7 @@ impl DriveApi {
                     .client
                     .get(self.url(&path))
                     .headers(self.auth_headers(token)?)
-                    .send()
+                    .send_retry()
                     .await?;
                 let page = Self::check(resp, "getTrashPaginated").await?;
                 let items = page_items(&page, key);
@@ -1843,7 +1858,7 @@ impl DriveApi {
                     .client
                     .get(self.url(&format!("/{key}/sync{}", query_string(&query))))
                     .headers(self.auth_headers(token)?)
-                    .send()
+                    .send_retry()
                     .await?;
                 let page = Self::check(resp, "getTrashSync").await?;
                 Ok(ListingPage {
@@ -1884,7 +1899,7 @@ impl DriveApi {
             .client
             .delete(self.url(&path))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "clearTrash").await?;
         Ok(())
@@ -1896,7 +1911,7 @@ impl DriveApi {
             .client
             .delete(self.url(&format!("/files/{uuid}")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "deleteFile").await?;
         Ok(())
@@ -1908,7 +1923,7 @@ impl DriveApi {
             .client
             .delete(self.url(&format!("/folders/{uuid}")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "deleteFolder").await?;
         Ok(())
@@ -1930,7 +1945,7 @@ impl DriveApi {
             .client
             .get(self.url("/backup/deviceAsFolder"))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "getBackupDevices").await
     }
@@ -1944,7 +1959,7 @@ impl DriveApi {
             .post(self.url("/backup/deviceAsFolder"))
             .headers(self.auth_headers(token)?)
             .json(&json!({ "deviceName": name }))
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "createBackupDevice").await
     }
@@ -1956,7 +1971,7 @@ impl DriveApi {
             .patch(self.url(&format!("/backup/deviceAsFolder/{uuid}")))
             .headers(self.auth_headers(token)?)
             .json(&json!({ "deviceName": name }))
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "renameBackupDevice").await
     }
@@ -1970,11 +1985,22 @@ impl DriveApi {
             .client
             .delete(self.url(&format!("/backup/deviceAsFolder/{uuid}")))
             .headers(self.auth_headers(token)?)
-            .send()
+            .send_retry()
             .await?;
         Self::check(resp, "deleteBackupDevice").await?;
         Ok(())
     }
+}
+
+/// Backoff for re-creating an emptied file while its trashed predecessor still
+/// holds the name (~3.5 s in total).
+const EMPTY_RECREATE_RETRY_MS: [u64; 4] = [250, 500, 1000, 2000];
+
+/// The upstream HTTP status of an engine error, when it came from the API.
+pub fn api_status(err: &anyhow::Error) -> Option<u16> {
+    err.chain()
+        .find_map(|c| c.downcast_ref::<ApiError>())
+        .map(ApiError::status_code)
 }
 
 #[cfg(test)]
