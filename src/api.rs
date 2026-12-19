@@ -27,23 +27,17 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// (`PaginationUtils.MAX_PAGE_SIZE`).
 pub const CURSOR_PAGE_LIMIT: u32 = 1000;
 
-/// Page size for the remaining offset-paginated listings (workspace context).
-pub const OFFSET_PAGE_LIMIT: u32 = 50;
-
 /// First `updatedAt` of a full trash scan via the sync endpoints (og
 /// `TrashService.SCAN_FROM`, `new Date(0).toISOString()`).
 const TRASH_SCAN_FROM: &str = "1970-01-01T00:00:00.000Z";
 
-/// Where the next page of a listing starts. Personal-drive listings are
-/// cursor-paginated (an opaque `nextCursor`); workspace listings still only have
-/// offset endpoints. Callers treat it as opaque: pass back what
+/// Where the next page of a listing starts: the opaque `nextCursor` of a
+/// cursor-paginated endpoint. Callers treat it as opaque: pass back what
 /// [`ListingPage::next`] returned.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PageCursor {
     /// `nextCursor` from a cursor-paginated endpoint.
     Cursor(String),
-    /// Offset into an offset-paginated endpoint.
-    Offset(u32),
 }
 
 /// One page of a folder or trash listing.
@@ -129,36 +123,6 @@ fn query_string(pairs: &[(&str, &str)]) -> String {
     format!("?{}", parts.join("&"))
 }
 
-/// The items of an offset-paginated (workspace) page. Accepted shapes, in
-/// order: an array under `key`; an array under `result` (the workspace
-/// endpoints' envelope); a bare top-level array; an object whose `key` is
-/// present but `null` (an empty page). Anything else is an unusable page, not
-/// an empty one (see [`cursor_page_items`]); the error names the top-level
-/// keys seen (never their values) to help diagnose a new shape.
-fn page_items(page: &Value, key: &str) -> Result<Vec<Value>> {
-    if let Some(items) = page
-        .get(key)
-        .and_then(Value::as_array)
-        .or_else(|| page.get("result").and_then(Value::as_array))
-        .or_else(|| page.as_array())
-    {
-        return Ok(items.clone());
-    }
-    if page.get(key).is_some_and(Value::is_null) {
-        return Ok(Vec::new());
-    }
-    let seen = match page.as_object() {
-        Some(obj) => {
-            let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
-            format!("top-level keys [{}]", keys.join(", "))
-        }
-        None => format!("a JSON {}", json_kind(page)),
-    };
-    Err(anyhow!(
-        "unusable page from the API: no `{key}` or `result` array (got {seen})"
-    ))
-}
-
 /// `maxSpaceBytes` of a `/users/limit` reply. Like the sizes elsewhere in this
 /// API (see [`crate::models::SizeField`]) it may arrive as a number or as a
 /// numeric string; both are accepted. Absent, `null`, negative or any other
@@ -232,10 +196,6 @@ impl Default for DriveTimeouts {
 pub struct DriveApi {
     client: Client,
     base: String,
-    /// Active workspace as (uuid, token). When set, requests carry the
-    /// `x-internxt-workspace` header and folder/trash/file-entry calls route to
-    /// the `/workspaces/{id}/...` endpoints.
-    workspace: Option<(String, String)>,
 }
 
 fn base_headers() -> HeaderMap {
@@ -299,18 +259,14 @@ impl DriveApi {
         DriveApi {
             client,
             base: config::drive_api_url(),
-            workspace: None,
         }
     }
 
-    /// Build a client scoped to the credentials' active workspace (if any), so
-    /// every request carries the workspace header and routes appropriately.
-    pub fn for_credentials(creds: &Credentials) -> Self {
-        let mut api = Self::new();
-        if let Some(w) = &creds.workspace {
-            api.workspace = Some((w.id.clone(), w.token.clone()));
-        }
-        api
+    /// Build a client for `creds`. Currently the same as [`Self::new`]: the
+    /// credentials carry nothing that changes how requests are built (the
+    /// token is still passed per call). Kept as the entry point front-ends use.
+    pub fn for_credentials(_creds: &Credentials) -> Self {
+        Self::new()
     }
 
     fn url(&self, path: &str) -> String {
@@ -327,21 +283,10 @@ impl DriveApi {
         format!("{}?path={}", self.url(&format!("/{kind}/meta")), encode_path(path))
     }
 
-    /// `true` when this client is scoped to an active workspace. Backups have
-    /// no workspace-scoped variant, so callers use this to skip/reject
-    /// backup-device lookups while a workspace is active.
-    pub fn is_workspace(&self) -> bool {
-        self.workspace.is_some()
-    }
-
-    /// Authenticated headers, including `x-internxt-workspace` when a workspace
-    /// is active (mirrors node SdkManager.init with a workspaceToken).
+    /// Authenticated headers (mirrors node SdkManager.init).
     fn auth_headers(&self, token: &str) -> Result<HeaderMap> {
         let mut h = base_headers();
         h.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {token}"))?);
-        if let Some((_, ws_token)) = &self.workspace {
-            h.insert("x-internxt-workspace", HeaderValue::from_str(ws_token)?);
-        }
         Ok(h)
     }
 
@@ -517,7 +462,7 @@ impl DriveApi {
     /// GET {payments}/subscriptions -> the billing `type`: `free`, `lifetime`,
     /// or `subscription`. This is the authoritative plan signal (legacy lifetime
     /// accounts report `lifetime` here even while the tier endpoint mislabels
-    /// them `free`). Best-effort; `None` on error/absent. Not workspace-scoped.
+    /// them `free`). Best-effort; `None` on error/absent.
     pub async fn user_subscription(&self, token: &str) -> Result<Option<String>> {
         let url = format!("{}/subscriptions", config::payments_api_url());
         let mut headers = base_headers();
@@ -562,10 +507,6 @@ impl DriveApi {
     /// * the file **extension is part of the path** (`/dir/notes.txt`, not
     ///   `/dir/notes`) — the bare stem answers `404 File not found`;
     /// * a missing file is a `404`, surfaced here as an `Err`.
-    ///
-    /// Not workspace-aware: og exposes no workspace-scoped variant, and this
-    /// account had no workspace to verify one against, so callers holding a
-    /// workspace-scoped client must keep using component-wise resolution.
     pub async fn get_file_by_path(&self, token: &str, path: &str) -> Result<DriveFileData> {
         let resp = self
             .client
@@ -854,8 +795,6 @@ impl DriveApi {
     /// extension/size/date filters have somewhere to live. Pass
     /// [`SearchFilters::default()`] for an unfiltered first page.
     ///
-    /// Workspace-aware: with a workspace active this searches that workspace's
-    /// drive (`/workspaces/{id}/fuzzy/{search}`) rather than the personal one.
     /// The search term is percent-encoded, so a term containing `/`, `?` or `#`
     /// can't corrupt the path. A term that is empty, `.` or `..` is refused
     /// before sending: as a path segment URL parsing drops it or resolves it
@@ -873,10 +812,7 @@ impl DriveApi {
             ));
         }
         let search = encode_segment(query);
-        let path = match &self.workspace {
-            Some((id, _)) => format!("/workspaces/{id}/fuzzy/{search}"),
-            None => format!("/fuzzy/{search}"),
-        };
+        let path = format!("/fuzzy/{search}");
         let resp = self
             .client
             .post(self.url(&path))
@@ -976,14 +912,10 @@ impl DriveApi {
     }
 
     /// GET folder ancestors — the chain from the folder itself (first element) up
-    /// to the account/workspace root (last element, `parentUuid: null`). Each entry
-    /// carries `uuid`/`plainName`/`parentUuid`. Workspace-aware
-    /// (`/workspaces/{id}/folders/{uuid}/ancestors`).
+    /// to the account root (last element, `parentUuid: null`). Each entry
+    /// carries `uuid`/`plainName`/`parentUuid`.
     pub async fn get_folder_ancestors(&self, token: &str, uuid: &str) -> Result<Value> {
-        let path = match &self.workspace {
-            Some((id, _)) => format!("/workspaces/{id}/folders/{uuid}/ancestors"),
-            None => format!("/folders/{uuid}/ancestors"),
-        };
+        let path = format!("/folders/{uuid}/ancestors");
         let resp = self
             .client
             .get(self.url(&path))
@@ -993,9 +925,7 @@ impl DriveApi {
         Self::check_body(resp, "getFolderAncestors").await
     }
 
-    /// POST /files (createFileEntryByUuid), or POST /workspaces/{id}/files when a
-    /// workspace is active. The workspace variant omits `creationTime` and adds a
-    /// `date` field (mirrors og workspaceClient.createFileEntry).
+    /// POST /files (createFileEntryByUuid).
     #[allow(clippy::too_many_arguments)]
     pub async fn create_file_entry(
         &self,
@@ -1009,40 +939,20 @@ impl DriveApi {
         creation_time: &str,
         modification_time: &str,
     ) -> Result<DriveFileData> {
-        let (path, body) = match &self.workspace {
-            Some((id, _)) => (
-                format!("/workspaces/{id}/files"),
-                json!({
-                    "name": plain_name,
-                    "plainName": plain_name,
-                    "type": file_type,
-                    "size": size,
-                    "folderUuid": folder_uuid,
-                    "fileId": file_id,
-                    "bucket": bucket,
-                    "encryptVersion": "03-aes",
-                    "modificationTime": modification_time,
-                    "date": modification_time,
-                }),
-            ),
-            None => (
-                "/files".to_string(),
-                json!({
-                    "plainName": plain_name,
-                    "type": file_type,
-                    "size": size,
-                    "folderUuid": folder_uuid,
-                    "fileId": file_id,
-                    "bucket": bucket,
-                    "encryptVersion": "03-aes",
-                    "creationTime": creation_time,
-                    "modificationTime": modification_time,
-                }),
-            ),
-        };
+        let body = json!({
+            "plainName": plain_name,
+            "type": file_type,
+            "size": size,
+            "folderUuid": folder_uuid,
+            "fileId": file_id,
+            "bucket": bucket,
+            "encryptVersion": "03-aes",
+            "creationTime": creation_time,
+            "modificationTime": modification_time,
+        });
         let resp = self
             .client
-            .post(self.url(&path))
+            .post(self.url("/files"))
             .headers(self.auth_headers(token)?)
             .json(&body)
             .send_retry()
@@ -1262,151 +1172,6 @@ impl DriveApi {
             .await?;
         let v = Self::check_body(resp, "createThumbnailEntry").await?;
         Ok(serde_json::from_value(v)?)
-    }
-
-    /// GET /workspaces/ — available + pending workspaces (WorkspacesResponse).
-    pub async fn get_workspaces(&self, token: &str) -> Result<Value> {
-        let resp = self
-            .client
-            .get(self.url("/workspaces/"))
-            .headers(self.auth_headers(token)?)
-            .send_retry()
-            .await?;
-        Self::check(resp, "getWorkspaces").await
-    }
-
-    /// GET /workspaces/{id}/credentials — network creds + token header for a workspace.
-    pub async fn get_workspace_credentials(&self, token: &str, workspace_id: &str) -> Result<Value> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/workspaces/{workspace_id}/credentials")))
-            .headers(self.auth_headers(token)?)
-            .send_retry()
-            .await?;
-        Self::check_body(resp, "getWorkspaceCredentials").await
-    }
-
-    // ---- Workspace administration ----
-    //
-    // These read the membership/quota side of a workspace, as opposed to the
-    // credentials the transfer paths need. All of them hand back raw [`Value`]
-    // rather than typed structs, on purpose: the account available for probing
-    // belongs to **no workspace at all** (`GET /workspaces/` answers
-    // `{"availableWorkspaces": [], "pendingWorkspaces": []}`), so every response
-    // observed was an empty list. Typing them would mean transcribing og's
-    // OpenAPI schema and presenting a guess as a contract. Raw values keep the
-    // uncertainty visible, and match how the other workspace and folder reads
-    // here already behave.
-    //
-    // The account-wide reads answer 200 with an empty body on an account with
-    // no workspace: `/workspaces/`, `/workspaces/pending-setup` and
-    // `/workspaces/invitations`.
-    //
-    // The `{workspace_id}`-scoped calls below exist and are reachable — each
-    // answers `404 {"message":"Workspace not found"}` for an id the caller
-    // cannot see, which is the handler talking, not the router: a genuinely
-    // absent route answers `404 Cannot GET /api/workspaces/...` instead.
-    // Confirmed for `/workspaces/{id}` and its `/members`, `/teams`, `/usage`,
-    // `/usage/member` and `/credentials` children. What is still unverified is
-    // the *shape* of a successful response — that needs a populated workspace.
-    // Anyone with one should re-probe and promote these to real types.
-
-    /// GET /workspaces/{id} -> a single workspace's details.
-    /// Unverified — see the note above.
-    pub async fn get_workspace(&self, token: &str, workspace_id: &str) -> Result<Value> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/workspaces/{workspace_id}")))
-            .headers(self.auth_headers(token)?)
-            .send_retry()
-            .await?;
-        Self::check(resp, "getWorkspace").await
-    }
-
-    /// GET /workspaces/{id}/members -> the workspace's members.
-    /// Unverified — see the note above.
-    pub async fn get_workspace_members(&self, token: &str, workspace_id: &str) -> Result<Value> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/workspaces/{workspace_id}/members")))
-            .headers(self.auth_headers(token)?)
-            .send_retry()
-            .await?;
-        Self::check(resp, "getWorkspaceMembers").await
-    }
-
-    /// GET /workspaces/{id}/teams -> the workspace's teams.
-    /// Unverified — see the note above.
-    pub async fn get_workspace_teams(&self, token: &str, workspace_id: &str) -> Result<Value> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/workspaces/{workspace_id}/teams")))
-            .headers(self.auth_headers(token)?)
-            .send_retry()
-            .await?;
-        Self::check(resp, "getWorkspaceTeams").await
-    }
-
-    /// GET /workspaces/{id}/usage -> the workspace's overall space usage.
-    /// Unverified — see the note above.
-    pub async fn get_workspace_usage(&self, token: &str, workspace_id: &str) -> Result<Value> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/workspaces/{workspace_id}/usage")))
-            .headers(self.auth_headers(token)?)
-            .send_retry()
-            .await?;
-        Self::check(resp, "getWorkspaceUsage").await
-    }
-
-    /// GET /workspaces/{id}/usage/member -> the calling member's own usage
-    /// within the workspace. Unverified — see the note above.
-    pub async fn get_workspace_member_usage(
-        &self,
-        token: &str,
-        workspace_id: &str,
-    ) -> Result<Value> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/workspaces/{workspace_id}/usage/member")))
-            .headers(self.auth_headers(token)?)
-            .send_retry()
-            .await?;
-        Self::check(resp, "getWorkspaceMemberUsage").await
-    }
-
-    /// GET /workspaces/pending-setup -> workspaces the caller owns that still
-    /// need setting up. Answers `200 []` on an account with no workspaces.
-    pub async fn get_pending_setup_workspaces(&self, token: &str) -> Result<Value> {
-        let resp = self
-            .client
-            .get(self.url("/workspaces/pending-setup"))
-            .headers(self.auth_headers(token)?)
-            .send_retry()
-            .await?;
-        Self::check(resp, "getPendingSetupWorkspaces").await
-    }
-
-    /// GET /workspaces/invitations -> workspace invitations awaiting the
-    /// caller's response. Answers `200 []` on an account with none.
-    ///
-    /// `limit` must be an integer in `1..=25` and `offset` must be >= 0; the
-    /// API rejects anything else with a `400` listing the violated rules.
-    pub async fn get_workspace_invitations(
-        &self,
-        token: &str,
-        limit: u32,
-        offset: u32,
-    ) -> Result<Value> {
-        let resp = self
-            .client
-            .get(self.url(&format!(
-                "/workspaces/invitations?limit={limit}&offset={offset}"
-            )))
-            .headers(self.auth_headers(token)?)
-            .send_retry()
-            .await?;
-        Self::check(resp, "getWorkspaceInvitations").await
     }
 
     // ---- Sharings (read + revoke) ----
@@ -1655,8 +1420,8 @@ impl DriveApi {
         Self::check_body(resp, "getFolderMeta").await
     }
 
-    /// One page of subfolders (returns `.folders`/`.result`). Personal endpoint is
-    /// `/folders/content/{uuid}/folders/`; workspace is `/workspaces/{id}/folders/{uuid}/folders/`.
+    /// One page of subfolders (returns `.folders`/`.result`). Endpoint is
+    /// `/folders/content/{uuid}/folders/`.
     #[deprecated(
         since = "0.2.0",
         note = "the personal offset endpoint is deprecated upstream; use `folder_subfolders_page` or `list_folder_subfolders`"
@@ -1667,14 +1432,9 @@ impl DriveApi {
         uuid: &str,
         offset: u32,
     ) -> Result<Value> {
-        let path = match &self.workspace {
-            Some((id, _)) => {
-                format!("/workspaces/{id}/folders/{uuid}/folders/?offset={offset}&limit=50")
-            }
-            None => format!(
-                "/folders/content/{uuid}/folders/?offset={offset}&limit=50&sort=plainName&order=ASC"
-            ),
-        };
+        let path = format!(
+            "/folders/content/{uuid}/folders/?offset={offset}&limit=50&sort=plainName&order=ASC"
+        );
         let resp = self
             .client
             .get(self.url(&path))
@@ -1684,8 +1444,8 @@ impl DriveApi {
         Self::check(resp, "getFolderFolders").await
     }
 
-    /// One page of files (returns `.files`/`.result`). Personal endpoint is
-    /// `/folders/content/{uuid}/files/`; workspace is `/workspaces/{id}/folders/{uuid}/files/`.
+    /// One page of files (returns `.files`/`.result`). Endpoint is
+    /// `/folders/content/{uuid}/files/`.
     #[deprecated(
         since = "0.2.0",
         note = "the personal offset endpoint is deprecated upstream; use `folder_subfiles_page` or `list_folder_subfiles`"
@@ -1696,14 +1456,9 @@ impl DriveApi {
         uuid: &str,
         offset: u32,
     ) -> Result<Value> {
-        let path = match &self.workspace {
-            Some((id, _)) => {
-                format!("/workspaces/{id}/folders/{uuid}/files/?offset={offset}&limit=50")
-            }
-            None => format!(
-                "/folders/content/{uuid}/files/?offset={offset}&limit=50&sort=plainName&order=ASC"
-            ),
-        };
+        let path = format!(
+            "/folders/content/{uuid}/files/?offset={offset}&limit=50&sort=plainName&order=ASC"
+        );
         let resp = self
             .client
             .get(self.url(&path))
@@ -1716,11 +1471,9 @@ impl DriveApi {
     /// One page of a folder's subfolders. Start with `from = None`, then pass
     /// back [`ListingPage::next`] until it is `None`.
     ///
-    /// Personal drive: `GET /folders/v2/content/{uuid}/folders` (cursor, up to
+    /// `GET /folders/v2/content/{uuid}/folders` (cursor, up to
     /// [`CURSOR_PAGE_LIMIT`] per page, sorted by plainName, only `EXISTS` items),
-    /// as og's `getFolderFoldersByUuidWithCursor`. Workspace: the offset endpoint
-    /// `/workspaces/{id}/folders/{uuid}/folders/` (no cursor variant exists), with
-    /// non-`EXISTS` items dropped so both contexts return the same thing.
+    /// as og's `getFolderFoldersByUuidWithCursor`.
     pub async fn folder_subfolders_page(
         &self,
         token: &str,
@@ -1732,7 +1485,7 @@ impl DriveApi {
     }
 
     /// One page of a folder's files; see [`DriveApi::folder_subfolders_page`].
-    /// Personal drive: `GET /folders/v2/content/{uuid}/files` with
+    /// `GET /folders/v2/content/{uuid}/files` with
     /// `withThumbnails=true`, so `thumbnails[]` stays populated as it was on the
     /// old offset endpoint.
     pub async fn folder_subfiles_page(
@@ -1786,91 +1539,45 @@ impl DriveApi {
             ContentKind::Files => "getFolderFiles",
             ContentKind::Folders => "getFolderFolders",
         };
-        match &self.workspace {
-            Some((id, _)) => {
-                let offset = match from {
-                    None => 0,
-                    Some(PageCursor::Offset(o)) => *o,
-                    Some(PageCursor::Cursor(_)) => {
-                        return Err(anyhow!("workspace listings are offset-paginated, got a cursor"))
-                    }
-                };
-                let path = format!(
-                    "/workspaces/{id}/folders/{uuid}/{key}/?offset={offset}&limit={OFFSET_PAGE_LIMIT}"
-                );
-                let resp = self
-                    .client
-                    .get(self.url(&path))
-                    .headers(self.auth_headers(token)?)
-                    .send_retry()
-                    .await?;
-                let page = Self::check_body(resp, ctx).await?;
-                let raw = page_items(&page, key)?;
-                let got = raw.len() as u32;
-                let next = (got >= OFFSET_PAGE_LIMIT).then(|| PageCursor::Offset(offset + got));
-                Ok(ListingPage {
-                    items: raw.into_iter().filter(item_is_live).collect(),
-                    next,
-                })
-            }
-            None => {
-                let cursor = match from {
-                    None => None,
-                    Some(PageCursor::Cursor(c)) => Some(c.as_str()),
-                    Some(PageCursor::Offset(_)) => {
-                        return Err(anyhow!("personal listings are cursor-paginated, got an offset"))
-                    }
-                };
-                let limit = CURSOR_PAGE_LIMIT.to_string();
-                let mut query: Vec<(&str, &str)> = vec![("limit", &limit), ("order", "ASC")];
-                if kind == ContentKind::Files {
-                    query.push(("withThumbnails", "true"));
-                }
-                if let Some(c) = cursor {
-                    query.push(("cursor", c));
-                }
-                let resp = self
-                    .client
-                    .get(self.url(&format!(
-                        "/folders/v2/content/{uuid}/{key}{}",
-                        query_string(&query)
-                    )))
-                    .headers(self.auth_headers(token)?)
-                    .send_retry()
-                    .await?;
-                let page = Self::check_body(resp, ctx).await?;
-                Ok(ListingPage {
-                    items: cursor_page_items(&page, key)?
-                        .into_iter()
-                        .filter(item_is_live)
-                        .collect(),
-                    next: next_cursor(&page)?,
-                })
-            }
+        let cursor = from.map(|PageCursor::Cursor(c)| c.as_str());
+        let limit = CURSOR_PAGE_LIMIT.to_string();
+        let mut query: Vec<(&str, &str)> = vec![("limit", &limit), ("order", "ASC")];
+        if kind == ContentKind::Files {
+            query.push(("withThumbnails", "true"));
         }
+        if let Some(c) = cursor {
+            query.push(("cursor", c));
+        }
+        let resp = self
+            .client
+            .get(self.url(&format!(
+                "/folders/v2/content/{uuid}/{key}{}",
+                query_string(&query)
+            )))
+            .headers(self.auth_headers(token)?)
+            .send_retry()
+            .await?;
+        let page = Self::check_body(resp, ctx).await?;
+        Ok(ListingPage {
+            items: cursor_page_items(&page, key)?
+                .into_iter()
+                .filter(item_is_live)
+                .collect(),
+            next: next_cursor(&page)?,
+        })
     }
 
-    /// Create a folder by parent uuid. Routes to `/workspaces/{id}/folders` when
-    /// a workspace is active (payload uses `name` instead of `plainName`).
+    /// POST /folders — create a folder by parent uuid.
     pub async fn create_folder(
         &self,
         token: &str,
         plain_name: &str,
         parent_folder_uuid: &str,
     ) -> Result<Value> {
-        let (path, body) = match &self.workspace {
-            Some((id, _)) => (
-                format!("/workspaces/{id}/folders"),
-                json!({ "name": plain_name, "parentFolderUuid": parent_folder_uuid }),
-            ),
-            None => (
-                "/folders".to_string(),
-                json!({ "plainName": plain_name, "parentFolderUuid": parent_folder_uuid }),
-            ),
-        };
+        let body = json!({ "plainName": plain_name, "parentFolderUuid": parent_folder_uuid });
         let resp = self
             .client
-            .post(self.url(&path))
+            .post(self.url("/folders"))
             .headers(self.auth_headers(token)?)
             .json(&body)
             .send_retry()
@@ -1953,23 +1660,15 @@ impl DriveApi {
         Ok(())
     }
 
-    /// One page of trash; `kind` is "files" or "folders". Personal uses
-    /// `/storage/trash/paginated`; workspace uses `/workspaces/{id}/trash` with a
-    /// singular `type` (`file`/`folder`).
+    /// One page of trash; `kind` is "files" or "folders". Uses
+    /// `/storage/trash/paginated`.
     #[deprecated(
         since = "0.2.0",
         note = "og moved trash listing to the cursor sync endpoints; use `trash_page` or `list_trash`"
     )]
     pub async fn trash_paginated(&self, token: &str, kind: &str, offset: u32) -> Result<Value> {
-        let path = match &self.workspace {
-            Some((id, _)) => {
-                let ws_type = if kind == "folders" { "folder" } else { "file" };
-                format!("/workspaces/{id}/trash?offset={offset}&limit=50&type={ws_type}")
-            }
-            None => {
-                format!("/storage/trash/paginated?limit=50&offset={offset}&type={kind}&root=true")
-            }
-        };
+        let path =
+            format!("/storage/trash/paginated?limit=50&offset={offset}&type={kind}&root=true");
         let resp = self
             .client
             .get(self.url(&path))
@@ -1982,11 +1681,10 @@ impl DriveApi {
     /// One page of trashed `kind` items (`"files"` or `"folders"`). Start with
     /// `from = None`, then pass back [`ListingPage::next`] until it is `None`.
     ///
-    /// Personal drive: `GET /files/sync` / `GET /folders/sync` with
+    /// `GET /files/sync` / `GET /folders/sync` with
     /// `status=TRASHED`, starting at `updatedAt=1970-01-01T00:00:00.000Z`, then
     /// following `nextCursor` (og `TrashService.getTrashedFiles/Folders`, which
-    /// replaced `/storage/trash/paginated`). Workspace: the offset endpoint
-    /// `/workspaces/{id}/trash` (no cursor variant exists).
+    /// replaced `/storage/trash/paginated`).
     pub async fn trash_page(
         &self,
         token: &str,
@@ -1998,57 +1696,23 @@ impl DriveApi {
             "folders" => "folders",
             other => return Err(anyhow!("unknown trash kind {other:?} (expected files or folders)")),
         };
-        match &self.workspace {
-            Some((id, _)) => {
-                let offset = match from {
-                    None => 0,
-                    Some(PageCursor::Offset(o)) => *o,
-                    Some(PageCursor::Cursor(_)) => {
-                        return Err(anyhow!("workspace trash is offset-paginated, got a cursor"))
-                    }
-                };
-                let ws_type = if key == "folders" { "folder" } else { "file" };
-                let path = format!(
-                    "/workspaces/{id}/trash?offset={offset}&limit={OFFSET_PAGE_LIMIT}&type={ws_type}"
-                );
-                let resp = self
-                    .client
-                    .get(self.url(&path))
-                    .headers(self.auth_headers(token)?)
-                    .send_retry()
-                    .await?;
-                let page = Self::check_body(resp, "getTrashPaginated").await?;
-                let items = page_items(&page, key)?;
-                let got = items.len() as u32;
-                // The workspace trash endpoint has been seen to return short
-                // pages mid-listing, so only an empty page ends it (as before).
-                let next = (got > 0).then(|| PageCursor::Offset(offset + got));
-                Ok(ListingPage { items, next })
-            }
-            None => {
-                let limit = CURSOR_PAGE_LIMIT.to_string();
-                let mut query: Vec<(&str, &str)> =
-                    vec![("status", "TRASHED"), ("limit", &limit)];
-                match from {
-                    None => query.push(("updatedAt", TRASH_SCAN_FROM)),
-                    Some(PageCursor::Cursor(c)) => query.push(("cursor", c)),
-                    Some(PageCursor::Offset(_)) => {
-                        return Err(anyhow!("personal trash is cursor-paginated, got an offset"))
-                    }
-                }
-                let resp = self
-                    .client
-                    .get(self.url(&format!("/{key}/sync{}", query_string(&query))))
-                    .headers(self.auth_headers(token)?)
-                    .send_retry()
-                    .await?;
-                let page = Self::check_body(resp, "getTrashSync").await?;
-                Ok(ListingPage {
-                    items: cursor_page_items(&page, key)?,
-                    next: next_cursor(&page)?,
-                })
-            }
+        let limit = CURSOR_PAGE_LIMIT.to_string();
+        let mut query: Vec<(&str, &str)> = vec![("status", "TRASHED"), ("limit", &limit)];
+        match from {
+            None => query.push(("updatedAt", TRASH_SCAN_FROM)),
+            Some(PageCursor::Cursor(c)) => query.push(("cursor", c)),
         }
+        let resp = self
+            .client
+            .get(self.url(&format!("/{key}/sync{}", query_string(&query))))
+            .headers(self.auth_headers(token)?)
+            .send_retry()
+            .await?;
+        let page = Self::check_body(resp, "getTrashSync").await?;
+        Ok(ListingPage {
+            items: cursor_page_items(&page, key)?,
+            next: next_cursor(&page)?,
+        })
     }
 
     /// Every trashed `kind` item (`"files"` or `"folders"`): all pages of
@@ -2070,16 +1734,11 @@ impl DriveApi {
         }
     }
 
-    /// Empty the trash permanently. Personal: DELETE /storage/trash/all;
-    /// workspace: DELETE /workspaces/{id}/trash.
+    /// DELETE /storage/trash/all — empty the trash permanently.
     pub async fn clear_trash(&self, token: &str) -> Result<()> {
-        let path = match &self.workspace {
-            Some((id, _)) => format!("/workspaces/{id}/trash"),
-            None => "/storage/trash/all".to_string(),
-        };
         let resp = self
             .client
-            .delete(self.url(&path))
+            .delete(self.url("/storage/trash/all"))
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
@@ -2119,7 +1778,6 @@ impl DriveApi {
     // listing/download against that folder's uuid — no dedicated endpoints or
     // client-side decryption needed beyond what folders already require
     // (names are stored server-side plaintext, like other Drive folders).
-    // Personal-account only: backups have no workspace-scoped variant.
 
     /// GET /backup/deviceAsFolder — list backup devices (each a Drive folder).
     pub async fn get_backup_devices(&self, token: &str) -> Result<Value> {
@@ -2187,7 +1845,7 @@ pub fn api_status(err: &anyhow::Error) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_path, encode_segment, query_string, DriveApi, ListingPage, PageCursor};
+    use super::{encode_path, encode_segment, query_string, DriveApi, ListingPage};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
@@ -2222,11 +1880,10 @@ mod tests {
         (format!("http://{addr}"), seen)
     }
 
-    fn api_at(base: String, workspace: Option<(&str, &str)>) -> DriveApi {
+    fn api_at(base: String) -> DriveApi {
         DriveApi {
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             base,
-            workspace: workspace.map(|(a, b)| (a.to_string(), b.to_string())),
         }
     }
 
@@ -2244,7 +1901,7 @@ mod tests {
             r#"{"files":[{"uuid":"a","status":"EXISTS"},{"uuid":"t","status":"TRASHED"}],"nextCursor":"c+1"}"#,
             r#"{"files":[{"uuid":"b","status":"EXISTS"}],"nextCursor":null}"#,
         ]);
-        let api = api_at(base, None);
+        let api = api_at(base);
         let items = api.list_folder_subfiles("tok", "parent").await.unwrap();
         let uuids: Vec<_> = items.iter().map(|i| i["uuid"].as_str().unwrap()).collect();
         assert_eq!(uuids, ["a", "b"]);
@@ -2262,7 +1919,7 @@ mod tests {
     #[tokio::test]
     async fn personal_folder_page_has_no_thumbnail_flag() {
         let (base, seen) = recording_server(vec![r#"{"folders":[],"nextCursor":null}"#]);
-        let page: ListingPage = api_at(base, None)
+        let page: ListingPage = api_at(base)
             .folder_subfolders_page("tok", "p", None)
             .await
             .unwrap();
@@ -2274,33 +1931,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_listing_stays_offset_paginated() {
-        let full: String = format!(
-            r#"{{"result":[{}]}}"#,
-            (0..50)
-                .map(|i| format!(r#"{{"uuid":"f{i}","status":"EXISTS"}}"#))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let full: &'static str = Box::leak(full.into_boxed_str());
-        let (base, seen) = recording_server(vec![full, r#"{"result":[{"uuid":"last"}]}"#]);
-        let items = api_at(base, Some(("ws", "wstok")))
-            .list_folder_subfolders("tok", "p")
-            .await
-            .unwrap();
-        assert_eq!(items.len(), 51);
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen[0], "GET /workspaces/ws/folders/p/folders/?offset=0&limit=50 HTTP/1.1");
-        assert_eq!(seen[1], "GET /workspaces/ws/folders/p/folders/?offset=50&limit=50 HTTP/1.1");
-    }
-
-    #[tokio::test]
     async fn personal_trash_uses_sync_endpoint() {
         let (base, seen) = recording_server(vec![
             r#"{"folders":[{"uuid":"x","status":"TRASHED"}],"nextCursor":"n1"}"#,
             r#"{"folders":[],"nextCursor":null}"#,
         ]);
-        let items = api_at(base, None).list_trash("tok", "folders").await.unwrap();
+        let items = api_at(base).list_trash("tok", "folders").await.unwrap();
         assert_eq!(items.len(), 1);
         let seen = seen.lock().unwrap();
         assert_eq!(
@@ -2316,7 +1952,7 @@ mod tests {
             r#"{"files":[],"nextCursor":"same"}"#,
             r#"{"files":[],"nextCursor":"same"}"#,
         ]);
-        let err = api_at(base, None)
+        let err = api_at(base)
             .list_folder_subfiles("tok", "p")
             .await
             .unwrap_err();
@@ -2325,7 +1961,7 @@ mod tests {
 
     #[tokio::test]
     async fn trash_rejects_unknown_kind() {
-        let api = api_at("http://127.0.0.1:9".into(), None);
+        let api = api_at("http://127.0.0.1:9".into());
         assert!(api.trash_page("tok", "items", None).await.is_err());
     }
 
@@ -2336,7 +1972,7 @@ mod tests {
             r#"{"files":[],"nextCursor":"B"}"#,
             r#"{"files":[],"nextCursor":"A"}"#,
         ]);
-        let err = api_at(base, None)
+        let err = api_at(base)
             .list_folder_subfiles("tok", "p")
             .await
             .unwrap_err();
@@ -2351,7 +1987,7 @@ mod tests {
             r#"{"files":[],"nextCursor":42}"#,
         ] {
             let (base, _) = recording_server(vec![body]);
-            let err = api_at(base, None)
+            let err = api_at(base)
                 .list_folder_subfiles("tok", "p")
                 .await
                 .unwrap_err();
@@ -2362,67 +1998,9 @@ mod tests {
     #[tokio::test]
     async fn personal_file_trash_uses_files_sync() {
         let (base, seen) = recording_server(vec![r#"{"files":[{"uuid":"f"}],"nextCursor":""}"#]);
-        let items = api_at(base, None).list_trash("tok", "files").await.unwrap();
+        let items = api_at(base).list_trash("tok", "files").await.unwrap();
         assert_eq!(items.len(), 1);
         assert!(seen.lock().unwrap()[0].starts_with("GET /files/sync?status=TRASHED&limit=1000&updatedAt="));
-    }
-
-    #[tokio::test]
-    async fn workspace_trash_pages_until_empty() {
-        let (base, seen) = recording_server(vec![
-            r#"{"result":[{"uuid":"a"},{"uuid":"b"}]}"#,
-            r#"{"result":[]}"#,
-        ]);
-        let items = api_at(base, Some(("ws", "wstok")))
-            .list_trash("tok", "files")
-            .await
-            .unwrap();
-        assert_eq!(items.len(), 2);
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen[0], "GET /workspaces/ws/trash?offset=0&limit=50&type=file HTTP/1.1");
-        assert_eq!(seen[1], "GET /workspaces/ws/trash?offset=2&limit=50&type=file HTTP/1.1");
-    }
-
-    /// Workspace pages (never verified against a live workspace) accept every
-    /// plausible shape, but garbage is still an error naming the keys seen.
-    #[tokio::test]
-    async fn workspace_page_shapes() {
-        let item = r#"{"uuid":"a","status":"EXISTS"}"#;
-        for (body, want) in [
-            (format!(r#"{{"files":[{item}]}}"#), 1),
-            (format!(r#"{{"result":[{item}]}}"#), 1),
-            (format!("[{item}]"), 1),
-            (r#"{"files":null}"#.to_string(), 0),
-        ] {
-            let body: &'static str = Box::leak(body.into_boxed_str());
-            let (base, _) = recording_server(vec![body]);
-            let items = api_at(base, Some(("ws", "t")))
-                .list_folder_subfiles("tok", "p")
-                .await
-                .unwrap_or_else(|e| panic!("{body}: {e:#}"));
-            assert_eq!(items.len(), want, "{body}");
-        }
-        for (body, keys) in [
-            (r#"{"files":"x","other":"value-not-key"}"#, Some("[files, other]")),
-            (r#"{"result":null}"#, Some("[result]")),
-            ("42", None),
-        ] {
-            let (base, _) = recording_server(vec![body]);
-            let err = api_at(base, Some(("ws", "t")))
-                .list_folder_subfiles("tok", "p")
-                .await
-                .unwrap_err();
-            let msg = err.to_string();
-            assert!(msg.contains("unusable page"), "{body}: {msg}");
-            assert!(!msg.contains("value-not-key"), "{body}: values leaked: {msg}");
-            if let Some(keys) = keys {
-                assert!(msg.contains(keys), "{body}: {msg}");
-            }
-        }
-        // The trash pages take the same shapes.
-        let (base, _) = recording_server(vec![r#"[{"uuid":"a"}]"#, r#"{"files":null}"#]);
-        let items = api_at(base, Some(("ws", "t"))).list_trash("tok", "files").await.unwrap();
-        assert_eq!(items.len(), 1);
     }
 
     /// `maxSpaceBytes` may be a number or a numeric string; absent, null or
@@ -2435,7 +2013,7 @@ mod tests {
             (r#"{"maxSpaceBytes":2.0e9}"#, 2_000_000_000),
         ] {
             let (base, _) = recording_server(vec![body]);
-            let got = api_at(base, None).space_limit("tok").await;
+            let got = api_at(base).space_limit("tok").await;
             assert_eq!(got.unwrap_or_else(|e| panic!("{body}: {e:#}")), want, "{body}");
         }
         for (body, needle) in [
@@ -2446,24 +2024,11 @@ mod tests {
             (r#"{"maxSpaceBytes":true}"#, "not a byte count"),
         ] {
             let (base, _) = recording_server(vec![body]);
-            let err = api_at(base, None).space_limit("tok").await.unwrap_err();
+            let err = api_at(base).space_limit("tok").await.unwrap_err();
             assert!(err.to_string().contains(needle), "{body}: {err:#}");
         }
     }
 
-    #[tokio::test]
-    async fn mismatched_page_cursor_kind_is_rejected() {
-        let api = api_at("http://127.0.0.1:9".into(), None);
-        assert!(api
-            .folder_subfiles_page("tok", "p", Some(&PageCursor::Offset(50)))
-            .await
-            .is_err());
-        let ws = api_at("http://127.0.0.1:9".into(), Some(("ws", "t")));
-        assert!(ws
-            .folder_subfiles_page("tok", "p", Some(&PageCursor::Cursor("c".into())))
-            .await
-            .is_err());
-    }
     use crate::models::{SearchFilters, SearchResult};
 
     #[test]
@@ -2610,19 +2175,19 @@ mod tests {
     #[tokio::test]
     async fn truncated_2xx_body_is_an_error_not_empty_success() {
         let (base, _) = raw_server(vec![truncated(r#"{"existentFiles":[{"uuid""#)]);
-        let r = api_at(base, None)
+        let r = api_at(base)
             .check_duplicate_files("tok", "p", &[("notes", "txt")])
             .await;
         assert!(r.is_err(), "{r:?}");
 
         let (base, _) = raw_server(vec![truncated(r#"{"uuid":"abc"#)]);
-        let r = api_at(base, None).create_folder("tok", "docs", "p").await;
+        let r = api_at(base).create_folder("tok", "docs", "p").await;
         assert!(r.is_err(), "{r:?}");
     }
 
     #[tokio::test]
     async fn empty_or_incomplete_2xx_body_is_an_error_where_a_body_is_required() {
-        let api = |base| api_at(base, None);
+        let api = |base| api_at(base);
         let (b, _) = raw_server(vec![ok_json("")]);
         assert!(api(b).check_duplicate_files("tok", "p", &[("n", "txt")]).await.is_err());
         let (b, _) = raw_server(vec![ok_json("{}")]);
@@ -2648,23 +2213,23 @@ mod tests {
         assert!(api(b).get_share_domains("tok").await.is_err());
         let (b, _) = raw_server(vec![ok_json("")]);
         assert!(api(b).refresh_user_credentials("tok").await.is_err());
-        // Workspace listings: an empty page body must not read as "folder empty".
+        // Listings: an empty page body must not read as "folder empty".
         let (b, _) = raw_server(vec![ok_json("")]);
-        assert!(api_at(b, Some(("ws", "t"))).list_folder_subfiles("tok", "p").await.is_err());
+        assert!(api(b).list_folder_subfiles("tok", "p").await.is_err());
         let (b, _) = raw_server(vec![ok_json("")]);
-        assert!(api_at(b, Some(("ws", "t"))).list_trash("tok", "files").await.is_err());
+        assert!(api(b).list_trash("tok", "files").await.is_err());
     }
 
     #[tokio::test]
     async fn create_folder_returns_the_record_with_its_uuid() {
         let (b, _) = raw_server(vec![ok_json(r#"{"uuid":"new","plainName":"docs"}"#)]);
-        let v = api_at(b, None).create_folder("tok", "docs", "p").await.unwrap();
+        let v = api_at(b).create_folder("tok", "docs", "p").await.unwrap();
         assert_eq!(v["uuid"], "new");
     }
 
     #[tokio::test]
     async fn bodiless_success_still_works() {
-        let api = |base| api_at(base, None);
+        let api = |base| api_at(base);
         let (b, _) = raw_server(vec![ok_json(""), no_content()]);
         let a = api(b);
         a.trash_items("tok", serde_json::json!([])).await.unwrap();
@@ -2675,16 +2240,13 @@ mod tests {
         a.rename_folder("tok", "u", "n").await.unwrap();
         assert!(a.mark_favorite("tok", "file", "u").await.unwrap());
         assert!(!a.unmark_favorite("tok", "file", "u").await.unwrap());
-        // Documented as answering 200 with an empty body on an account with no workspace.
-        let (b, _) = raw_server(vec![ok_json("")]);
-        assert!(api(b).get_workspaces("tok").await.unwrap().is_null());
     }
 
     #[tokio::test]
     async fn search_rejects_dot_segment_terms_before_sending() {
         for term in [".", "..", ""] {
             let (b, seen) = raw_server(vec![ok_json(r#"{"data":[]}"#)]);
-            let err = api_at(b, None)
+            let err = api_at(b)
                 .global_search("tok", term, &SearchFilters::default())
                 .await
                 .unwrap_err();
@@ -2696,34 +2258,31 @@ mod tests {
     #[tokio::test]
     async fn search_term_arrives_as_one_intact_segment() {
         let term = "a/b?c#d%e\\f g é... %2E ..";
-        for ws in [None, Some(("ws", "t"))] {
-            let (b, seen) = raw_server(vec![ok_json(r#"{"data":[]}"#)]);
-            api_at(b, ws)
-                .global_search("tok", term, &SearchFilters::default())
-                .await
-                .unwrap();
-            let line = seen.lock().unwrap()[0].0.clone();
-            let prefix = if ws.is_some() { "POST /workspaces/ws/fuzzy/" } else { "POST /fuzzy/" };
-            let seg = line
-                .strip_prefix(prefix)
-                .and_then(|r| r.strip_suffix(" HTTP/1.1"))
-                .unwrap_or_else(|| panic!("{line}"));
-            assert!(!seg.contains('/') && !seg.contains('?') && !seg.contains('#'), "{seg}");
-            // Percent-decode the segment and compare with the original term.
-            let bytes = seg.as_bytes();
-            let mut out = Vec::new();
-            let mut i = 0;
-            while i < bytes.len() {
-                if bytes[i] == b'%' {
-                    out.push(u8::from_str_radix(&seg[i + 1..i + 3], 16).unwrap());
-                    i += 3;
-                } else {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
+        let (b, seen) = raw_server(vec![ok_json(r#"{"data":[]}"#)]);
+        api_at(b)
+            .global_search("tok", term, &SearchFilters::default())
+            .await
+            .unwrap();
+        let line = seen.lock().unwrap()[0].0.clone();
+        let seg = line
+            .strip_prefix("POST /fuzzy/")
+            .and_then(|r| r.strip_suffix(" HTTP/1.1"))
+            .unwrap_or_else(|| panic!("{line}"));
+        assert!(!seg.contains('/') && !seg.contains('?') && !seg.contains('#'), "{seg}");
+        // Percent-decode the segment and compare with the original term.
+        let bytes = seg.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                out.push(u8::from_str_radix(&seg[i + 1..i + 3], 16).unwrap());
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
             }
-            assert_eq!(String::from_utf8(out).unwrap(), term);
         }
+        assert_eq!(String::from_utf8(out).unwrap(), term);
     }
 
     #[tokio::test]
@@ -2731,7 +2290,7 @@ mod tests {
         let mtime = "2026-02-03T04:05:06.000Z";
         let file = r#"{"uuid":"u","fileId":"f","size":3}"#;
         let (b, seen) = raw_server(vec![ok_json(file), ok_json(file), ok_json(file)]);
-        let api = api_at(b, None);
+        let api = api_at(b);
         api.create_file_entry("tok", "n", "txt", 3, "p", "f", "bkt", mtime, mtime)
             .await
             .unwrap();
@@ -2747,7 +2306,7 @@ mod tests {
 
         // The old method is unchanged on the wire.
         let (b, seen) = raw_server(vec![ok_json(file)]);
-        api_at(b, None).replace_file("tok", "u", "f", 3).await.unwrap();
+        api_at(b).replace_file("tok", "u", "f", 3).await.unwrap();
         assert!(!seen.lock().unwrap()[0].1.contains("modificationTime"));
     }
 
@@ -2757,7 +2316,7 @@ mod tests {
         let file = r#"{"uuid":"u","fileId":"f","size":3}"#;
         // In place.
         let (b, seen) = raw_server(vec![ok_json(file)]);
-        api_at(b, None)
+        api_at(b)
             .replace_file_or_recreate_with_mtime("tok", "u", "f", 3, "n", "txt", "p", "bkt", mtime, mtime)
             .await
             .unwrap();
@@ -2766,7 +2325,7 @@ mod tests {
         assert!(put.1.contains(&format!(r#""modificationTime":"{mtime}""#)), "{}", put.1);
         // Zero-byte: trash, then create carrying the mtime.
         let (b, seen) = raw_server(vec![ok_json(""), ok_json(r#"{"uuid":"new","size":0}"#)]);
-        let d = api_at(b, None)
+        let d = api_at(b)
             .replace_file_or_recreate_with_mtime("tok", "u", "", 0, "n", "txt", "p", "bkt", mtime, mtime)
             .await
             .unwrap();

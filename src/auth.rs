@@ -2,7 +2,6 @@
 //! the front-end's concern — nothing here touches the filesystem.
 
 use anyhow::{anyhow, Result};
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::Value;
 
 use crate::api::DriveApi;
@@ -67,10 +66,6 @@ pub async fn login(
         return Err(anyhow!("decrypted mnemonic is invalid"));
     }
 
-    // Decrypt the ecc/kyber private keys when the response carries them. These
-    // are only needed to decrypt workspace mnemonics, so failure is non-fatal.
-    let (ecc_private_key, kyber_private_key) = decrypt_user_keys(user, password);
-
     let creds = Credentials {
         token,
         user: UserInfo {
@@ -80,10 +75,7 @@ pub async fn login(
             bridge_user: field(user, "bridgeUser")?,
             user_id: field(user, "userId")?,
             root_folder_id: field(user, "rootFolderId")?,
-            ecc_private_key,
-            kyber_private_key,
         },
-        workspace: None,
     };
     Ok(creds)
 }
@@ -91,19 +83,10 @@ pub async fn login(
 /// Builds credentials from a completed web-based (universal-link) SSO login.
 ///
 /// The web app has already decrypted everything client-side and delivered the
-/// clear `mnemonic`, session `token` and ecc `private_key_pem` via the callback.
-/// We only need to fetch the rest of the user identity from `refreshUserCredentials`.
-///
-/// The kyber private key is intentionally dropped: the universal link never
-/// carries it and the refresh endpoint returns it still encrypted (there is no
-/// password in the SSO flow to decrypt it). ecc-only workspaces still work;
-/// hybrid (Kyber) workspaces require a legacy login. Mirrors og/cli
-/// universal-link.service.ts, which likewise never obtains a usable kyber key.
-pub async fn build_sso_credentials(
-    mnemonic: &str,
-    token: &str,
-    private_key_pem: &str,
-) -> Result<Credentials> {
+/// clear `mnemonic` and session `token` via the callback. We only need to fetch
+/// the rest of the user identity from `refreshUserCredentials`. Mirrors og/cli
+/// universal-link.service.ts.
+pub async fn build_sso_credentials(mnemonic: &str, token: &str) -> Result<Credentials> {
     if !crypto::validate_mnemonic(mnemonic) {
         return Err(anyhow!("decrypted mnemonic is invalid"));
     }
@@ -124,35 +107,9 @@ pub async fn build_sso_credentials(
             bridge_user: field(user, "bridgeUser")?,
             user_id: field(user, "userId")?,
             root_folder_id: field(user, "rootFolderId")?,
-            // Stored as base64(armored PEM), same shape as decrypt_user_keys.
-            ecc_private_key: Some(B64.encode(private_key_pem.as_bytes())),
-            kyber_private_key: None,
         },
-        workspace: None,
     };
     Ok(creds)
-}
-
-/// Decrypts the user's ecc + kyber private keys from the login response and
-/// returns them base64-encoded as stored (mirrors node `doLogin`). Returns
-/// `None` for a key when it is absent or cannot be decrypted.
-fn decrypt_user_keys(user: &Value, password: &str) -> (Option<String>, Option<String>) {
-    let decrypt = |encrypted: &str| -> Option<String> {
-        let plain = crypto::decrypt_private_key(encrypted, password).ok()?;
-        if plain.is_empty() {
-            return None;
-        }
-        Some(B64.encode(plain.as_bytes()))
-    };
-    // Prefer the structured `keys.ecc/kyber`; fall back to the legacy `privateKey`.
-    let ecc_enc = user["keys"]["ecc"]["privateKey"]
-        .as_str()
-        .or_else(|| user["privateKey"].as_str())
-        .filter(|s| !s.is_empty());
-    let kyber_enc = user["keys"]["kyber"]["privateKey"]
-        .as_str()
-        .filter(|s| !s.is_empty());
-    (ecc_enc.and_then(decrypt), kyber_enc.and_then(decrypt))
 }
 
 /// Parses the `exp`/`iat` claims (unix seconds) from a JWT without verifying
@@ -199,24 +156,13 @@ fn refresh_required(exp: i64, iat: Option<i64>, now: i64) -> bool {
     remaining <= threshold
 }
 
-/// Like `refresh_required`, but also returns `true` for an already-expired
-/// token. Used for the workspace-token path, which — unlike the main-token
-/// path in `refresh_credentials` — has no separate early "already expired"
-/// guard before this check, so `refresh_required`'s "already expired -> false"
-/// branch must not be mistaken for "no refresh needed" here: an expired
-/// workspace token still needs a refresh attempt (and a hard error if that
-/// attempt fails), not silent reuse.
-fn ws_refresh_required(exp: i64, iat: Option<i64>, now: i64) -> bool {
-    exp - now <= 0 || refresh_required(exp, iat, now)
-}
-
 /// Validates and, mirroring node's `getAuthDetails`, refreshes credentials when
 /// the token is within two days of expiry. Pure: takes the current credentials
 /// and returns the (possibly-updated) ones plus a `changed` flag — persistence is
 /// the front-end's job (core does no filesystem I/O). The front-end reads the
 /// stored creds, calls this, and re-saves when `changed`.
 ///
-/// `on_warn` receives best-effort diagnostic messages (a token/workspace refresh
+/// `on_warn` receives best-effort diagnostic messages (a token refresh
 /// that failed but left a still-valid session); core never prints them itself.
 ///
 /// A session that can't be used at all (expired token, malformed token or
@@ -255,78 +201,7 @@ pub async fn refresh_credentials(
         }
     }
 
-    // Refresh the workspace credentials when their token is near/at expiry, by
-    // re-fetching them (the network creds + tokenHeader rotate; the mnemonic and
-    // root folder are stable). Best-effort, like the user-token refresh — *unless*
-    // the workspace token is already expired: `refresh_required` returns `false`
-    // for an already-expired token (see its doc comment), so without this check
-    // an expired workspace token would be silently treated as "no refresh
-    // needed" and kept as-is, leading to opaque 401s on every workspace call
-    // downstream. When already expired we still attempt a refresh (unlike the
-    // main-token path, which errors out immediately), but a failed attempt is a
-    // hard error rather than a warning, since there is no fallback valid session.
-    if let Some(ws) = &creds.workspace {
-        let ws_claims = jwt_claims(&ws.token);
-        let ws_expired = ws_claims.map(|(exp, _)| exp - now <= 0).unwrap_or(true);
-        let ws_refresh_required = ws_claims
-            .map(|(exp, iat)| ws_refresh_required(exp, iat, now))
-            .unwrap_or(true);
-        if ws_refresh_required {
-            match refresh_workspace_credentials(&creds.token, ws.id.clone()).await {
-                Ok(Some((token, bucket, user, pass))) => {
-                    if let Some(w) = creds.workspace.as_mut() {
-                        w.token = token;
-                        w.bucket = bucket;
-                        w.network_user = user;
-                        w.network_pass = pass;
-                    }
-                    changed = true;
-                }
-                Ok(None) => {
-                    if ws_expired {
-                        return Err(anyhow!("Your workspace session has expired."));
-                    }
-                }
-                Err(e) => {
-                    if ws_expired {
-                        return Err(anyhow!(
-                            "Your workspace session has expired and could not be refreshed: {e}"
-                        ));
-                    }
-                    on_warn(&format!("workspace refresh failed: {e}"));
-                }
-            }
-        }
-    }
-
     Ok((creds, changed))
-}
-
-/// Re-fetches a workspace's network credentials + token header. Returns
-/// `(tokenHeader, bucket, networkUser, networkPass)`.
-async fn refresh_workspace_credentials(
-    token: &str,
-    workspace_id: String,
-) -> Result<Option<(String, String, String, String)>> {
-    let v = DriveApi::new()
-        .get_workspace_credentials(token, &workspace_id)
-        .await?;
-    let token_header = match v["tokenHeader"].as_str() {
-        Some(t) => t.to_string(),
-        None => return Ok(None),
-    };
-    // Storing an empty bucket/user/pass would break every later workspace
-    // transfer; a reply missing one is an error, not a refresh.
-    let required = |v: &Value, what: &str| {
-        v.as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .ok_or_else(|| anyhow!("workspace credentials response has no {what}"))
-    };
-    let bucket = required(&v["bucket"], "bucket")?;
-    let user = required(&v["credentials"]["networkUser"], "networkUser")?;
-    let pass = required(&v["credentials"]["networkPass"], "networkPass")?;
-    Ok(Some((token_header, bucket, user, pass)))
 }
 
 fn field(user: &Value, key: &str) -> Result<String> {
@@ -393,20 +268,6 @@ mod tests {
         assert!(!refresh_required(exp, Some(iat), exp)); // already expired -> false
     }
 
-    #[test]
-    fn ws_refresh_required_treats_expired_as_needing_refresh() {
-        let iat = 1_000_000;
-        let exp = 1_000_000 + 1000; // 1000s lifetime -> 500s threshold
-        // Same as `refresh_required` while the token is still valid.
-        assert!(!ws_refresh_required(exp, Some(iat), exp - 501));
-        assert!(ws_refresh_required(exp, Some(iat), exp - 500));
-        // Unlike `refresh_required`, an already-expired token is also
-        // "refresh required" — this is the bug fix under test: without it,
-        // an expired workspace token would be silently treated as fine.
-        assert!(ws_refresh_required(exp, Some(iat), exp));
-        assert!(ws_refresh_required(exp, Some(iat), exp + 1));
-    }
-
     #[tokio::test]
     async fn refresh_credentials_marks_dead_sessions_as_such() {
         let creds = |token: String, mnemonic: &str| Credentials {
@@ -418,10 +279,7 @@ mod tests {
                 bridge_user: "a@example.com".into(),
                 user_id: "u".into(),
                 root_folder_id: "r".into(),
-                ecc_private_key: None,
-                kyber_private_key: None,
             },
-            workspace: None,
         };
         let valid = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
         let expired = make_jwt(r#"{"alg":"HS256"}"#, r#"{"exp":1000,"iat":500}"#);
