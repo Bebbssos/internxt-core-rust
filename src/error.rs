@@ -404,9 +404,6 @@ impl std::error::Error for SessionDead {}
 ///   bucket's network credentials, not the session token;
 /// - presigned storage URLs (`uploadFile`, `uploadPart`);
 /// - the VPN service.
-///
-/// A workspace session that couldn't be refreshed doesn't count either —
-/// that says nothing about the account's own session.
 pub fn is_session_dead(err: &anyhow::Error) -> bool {
     err.chain().any(|e| {
         e.downcast_ref::<SessionDead>().is_some()
@@ -552,7 +549,7 @@ mod tests {
     fn only_a_drive_401_is_a_dead_session() {
         let dead = |e: ApiError| is_session_dead(&anyhow::Error::new(e).context("ctx"));
         let u = StatusCode::UNAUTHORIZED;
-        for ctx in ["getFolderMeta", "refreshUserCredentials", "getWorkspaceCredentials", "createFolder"] {
+        for ctx in ["getFolderMeta", "refreshUserCredentials", "getFileMeta", "createFolder"] {
             assert!(dead(ApiError::new(ctx, u, "")), "{ctx}");
         }
         for ctx in LOGIN_CONTEXTS {

@@ -13,15 +13,15 @@ where
 }
 
 /// Persisted credentials (our own format; stored AES-encrypted like the node CLI).
+///
+/// Unknown fields are ignored on load (no `deny_unknown_fields`), so data
+/// written by older versions still loads; fields this struct no longer has are
+/// dropped and not written back.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Credentials {
     /// JWT used as Bearer for the drive API (the node CLI's `newToken`).
     pub token: String,
     pub user: UserInfo,
-    /// Active workspace context (set by `workspaces use`), if any. When present,
-    /// all drive/network operations are scoped to this workspace.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<WorkspaceContext>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -33,80 +33,32 @@ pub struct UserInfo {
     pub bridge_user: String,
     pub user_id: String,
     pub root_folder_id: String,
-    /// Decrypted ecc (OpenPGP) private key, base64(armored). Needed to decrypt
-    /// workspace mnemonics. Optional: only present for key-aware logins.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ecc_private_key: Option<String>,
-    /// Decrypted kyber private key, base64(raw). Optional (hybrid workspaces only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kyber_private_key: Option<String>,
-}
-
-/// Persisted active-workspace context. Mirrors the node CLI's stored `workspace`
-/// (credentials + decrypted workspace mnemonic).
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct WorkspaceContext {
-    /// Workspace uuid (used in `/workspaces/{id}/...` routes and the web link).
-    pub id: String,
-    pub name: String,
-    /// `x-internxt-workspace` header value (WorkspaceCredentialsDetails.tokenHeader).
-    pub token: String,
-    pub bucket: String,
-    /// Network (bridge) basic-auth user/pass for workspace transfers.
-    pub network_user: String,
-    pub network_pass: String,
-    /// Decrypted workspace mnemonic (WorkspaceUser.key after hybrid decrypt).
-    pub mnemonic: String,
-    /// Workspace root folder uuid (default browse/upload target).
-    pub root_folder_id: String,
 }
 
 impl Credentials {
-    /// Network basic-auth user: workspace network user when a workspace is active,
-    /// else the personal bridge user.
+    /// Network basic-auth user: the account's bridge user.
     pub fn net_user(&self) -> &str {
-        match &self.workspace {
-            Some(w) => &w.network_user,
-            None => &self.user.bridge_user,
-        }
+        &self.user.bridge_user
     }
 
-    /// Network basic-auth password source (sha256'd downstream): workspace network
-    /// pass when active, else the personal userId.
+    /// Network basic-auth password source (sha256'd downstream): the userId.
     pub fn net_pass(&self) -> &str {
-        match &self.workspace {
-            Some(w) => &w.network_pass,
-            None => &self.user.user_id,
-        }
+        &self.user.user_id
     }
 
-    /// Active bucket: workspace bucket when active, else personal bucket.
+    /// The account's bucket.
     pub fn bucket(&self) -> &str {
-        match &self.workspace {
-            Some(w) => &w.bucket,
-            None => &self.user.bucket,
-        }
+        &self.user.bucket
     }
 
-    /// Active mnemonic for file-key derivation: workspace mnemonic when active.
+    /// The mnemonic used for file-key derivation.
     pub fn mnemonic(&self) -> &str {
-        match &self.workspace {
-            Some(w) => &w.mnemonic,
-            None => &self.user.mnemonic,
-        }
+        &self.user.mnemonic
     }
 
-    /// Default root folder: workspace root when active, else personal root.
+    /// The account's root folder uuid.
     pub fn root_folder(&self) -> &str {
-        match &self.workspace {
-            Some(w) => &w.root_folder_id,
-            None => &self.user.root_folder_id,
-        }
-    }
-
-    /// Active workspace uuid, if any.
-    pub fn workspace_id(&self) -> Option<&str> {
-        self.workspace.as_ref().map(|w| w.id.as_str())
+        &self.user.root_folder_id
     }
 }
 
@@ -665,6 +617,61 @@ pub struct SharingRole {
 
 #[cfg(test)]
 mod tests {
+    /// Credentials saved by versions that supported workspaces may carry a
+    /// selected `workspace` (with its own token, bucket, network credentials
+    /// and mnemonic) plus the decrypted ecc/kyber private keys. Workspaces are
+    /// gone: such data must still load, yield the personal account, and not
+    /// write those fields back.
+    #[test]
+    fn old_credentials_with_workspace_fields_load_as_personal() {
+        let old = r#"{
+            "token": "jwt",
+            "user": {
+                "email": "a@example.com",
+                "mnemonic": "personal words",
+                "bucket": "personal-bucket",
+                "bridge_user": "a@example.com",
+                "user_id": "uid",
+                "root_folder_id": "personal-root",
+                "ecc_private_key": "ZWNj",
+                "kyber_private_key": "a3liZXI="
+            },
+            "workspace": {
+                "id": "ws-uuid",
+                "name": "Team",
+                "token": "ws-token",
+                "bucket": "ws-bucket",
+                "network_user": "ws-user",
+                "network_pass": "ws-pass",
+                "mnemonic": "workspace words",
+                "root_folder_id": "ws-root"
+            }
+        }"#;
+        let c: super::Credentials = serde_json::from_str(old).unwrap();
+        assert_eq!(c.token, "jwt");
+        assert_eq!(c.bucket(), "personal-bucket");
+        assert_eq!(c.root_folder(), "personal-root");
+        assert_eq!(c.mnemonic(), "personal words");
+        assert_eq!(c.net_user(), "a@example.com");
+        assert_eq!(c.net_pass(), "uid");
+
+        let saved = serde_json::to_value(&c).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({
+                "token": "jwt",
+                "user": {
+                    "email": "a@example.com",
+                    "mnemonic": "personal words",
+                    "bucket": "personal-bucket",
+                    "bridge_user": "a@example.com",
+                    "user_id": "uid",
+                    "root_folder_id": "personal-root"
+                }
+            })
+        );
+    }
+
     #[test]
     fn folder_path_meta_liveness_prefers_status() {
         let parse = |j: &str| serde_json::from_str::<super::FolderPathMeta>(j).unwrap();

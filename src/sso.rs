@@ -42,7 +42,6 @@ pub trait SsoCallbackServer {
 struct SsoSession {
     mnemonic: String,
     token: String,
-    private_key_pem: String,
 }
 
 /// Runs the SSO login flow over a caller-provided callback transport.
@@ -61,7 +60,7 @@ pub async fn login(
     on_login_url(&login_url);
 
     let session = decode_session(server.wait().await?)?;
-    auth::build_sso_credentials(&session.mnemonic, &session.token, &session.private_key_pem).await
+    auth::build_sso_credentials(&session.mnemonic, &session.token).await
 }
 
 /// Builds the web login URL for a base64-encoded redirect URI. Exposed so a
@@ -97,8 +96,10 @@ pub fn callback_ok(cb: &SsoCallback) -> bool {
 }
 
 fn decode_session(cb: SsoCallback) -> Result<SsoSession> {
-    let (mnemonic, token, private_key) = match (cb.mnemonic, cb.new_token, cb.private_key) {
-        (Some(m), Some(t), Some(p)) if !m.is_empty() && !t.is_empty() && !p.is_empty() => (m, t, p),
+    // The private key must still be delivered for the callback to count as a
+    // successful login (as in og), but nothing here needs its value.
+    let (mnemonic, token) = match (cb.mnemonic, cb.new_token, cb.private_key) {
+        (Some(m), Some(t), Some(p)) if !m.is_empty() && !t.is_empty() && !p.is_empty() => (m, t),
         _ => return Err(anyhow!("Login has failed, please try again")),
     };
 
@@ -112,6 +113,5 @@ fn decode_session(cb: SsoCallback) -> Result<SsoSession> {
     Ok(SsoSession {
         mnemonic: decode(&mnemonic, "mnemonic")?,
         token: decode(&token, "token")?,
-        private_key_pem: decode(&private_key, "privateKey")?,
     })
 }
