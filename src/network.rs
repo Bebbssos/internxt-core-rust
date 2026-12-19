@@ -68,6 +68,19 @@ pub struct NetworkApi {
     auth_header: HeaderValue,
 }
 
+/// Strip the query string (and fragment) from the URL a reqwest error carries.
+/// Shard/part URLs are presigned S3 URLs whose query string *is* the
+/// credential (`X-Amz-Signature`, `X-Amz-Credential`, ...), and reqwest puts
+/// the full URL into its error text ("error sending request for url (...)"),
+/// which front-ends print. Scheme, host and path are kept for diagnosis.
+pub(crate) fn redact_url(mut e: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = e.url_mut() {
+        url.set_query(None);
+        url.set_fragment(None);
+    }
+    e
+}
+
 /// One uploaded part reference for the multipart finish payload.
 #[derive(Clone)]
 pub struct PartRef {
@@ -160,9 +173,10 @@ impl NetworkApi {
             .header(CONTENT_LENGTH, len)
             .body(Body::wrap_stream(stream))
             .send_retry()
-            .await?;
+            .await
+            .map_err(redact_url)?;
         if !resp.status().is_success() {
-            return Err(ApiError::from_response("uploadFile", resp).await.into());
+            return Err(ApiError::from_storage_response("uploadFile", resp).await.into());
         }
         Ok(())
     }
@@ -176,9 +190,10 @@ impl NetworkApi {
             .header(CONTENT_LENGTH, len)
             .body(body)
             .send_retry()
-            .await?;
+            .await
+            .map_err(redact_url)?;
         if !resp.status().is_success() {
-            return Err(ApiError::from_response("uploadPart", resp).await.into());
+            return Err(ApiError::from_storage_response("uploadPart", resp).await.into());
         }
         let etag = resp
             .headers()
@@ -266,7 +281,7 @@ impl NetworkApi {
 
     /// GET a shard url, returns the streaming response for chunked decrypt-to-disk.
     pub async fn download_shard_stream(&self, url: &str) -> Result<Response> {
-        let resp = self.client.get(url).send_retry().await?;
+        let resp = self.client.get(url).send_retry().await.map_err(redact_url)?;
         if !resp.status().is_success() {
             // The body is left unread here: a stalled shard GET must not turn
             // the error path into a second wait. The status is what callers act on.
@@ -289,7 +304,8 @@ impl NetworkApi {
             .get(url)
             .header("Range", format!("bytes={start}-{end}"))
             .send_retry()
-            .await?;
+            .await
+            .map_err(redact_url)?;
         if !resp.status().is_success() {
             return Err(ApiError::new("downloadShard range", resp.status(), "").into());
         }
@@ -302,5 +318,25 @@ impl NetworkApi {
             ));
         }
         Ok(resp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn redact_url_drops_query_but_keeps_host_and_path() {
+        // Port 1 on localhost refuses the connection; the error carries the URL.
+        let err = reqwest::Client::new()
+            .get("http://127.0.0.1:1/bucket/obj?X-Amz-Signature=SECRETSIG&X-Amz-Credential=AKIA#frag")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("SECRETSIG"));
+        let err = redact_url(err);
+        let text = format!("{err} {err:?}");
+        assert!(!text.contains("SECRETSIG") && !text.contains("AKIA") && !text.contains("frag"), "{text}");
+        assert_eq!(err.url().map(|u| u.as_str()), Some("http://127.0.0.1:1/bucket/obj"));
     }
 }

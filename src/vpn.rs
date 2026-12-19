@@ -164,7 +164,14 @@ impl VpnApi {
     /// [`ApiError`] carrying the upstream status.
     async fn check(resp: reqwest::Response, ctx: &str) -> Result<Value> {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = match resp.text().await {
+            Ok(text) => text,
+            Err(e) if status.is_success() => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("{ctx}: could not read the response body")))
+            }
+            Err(_) => String::new(),
+        };
         if !status.is_success() {
             return Err(ApiError::new(ctx, status, text).into());
         }

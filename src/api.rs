@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::config;
 use crate::error::ApiError;
 use crate::http::SendRetry;
-use crate::models::{Credentials, DriveFileData, FileLimits, FileVersion, FolderPathMeta, FolderStats, FolderTree, SearchFilters, SearchResult, SharingRole, UserPublicKeyResponse};
+use crate::models::{Credentials, DriveFileData, FileLimits, FileVersion, FolderPathMeta, FolderStats, SearchFilters, SearchResult, SharingRole, UserPublicKeyResponse};
 
 /// Connecting to a reachable API host should be fast; anything slower almost
 /// certainly means a dead peer or a firewalled black hole rather than a slow
@@ -130,13 +130,24 @@ fn query_string(pairs: &[(&str, &str)]) -> String {
 }
 
 /// The items array of an offset-paginated (workspace) response under `key`,
-/// falling back to `result`, the workspace endpoints' envelope.
-fn page_items(page: &Value, key: &str) -> Vec<Value> {
+/// falling back to `result`, the workspace endpoints' envelope. Neither being
+/// an array is an unusable page, not an empty one (see [`cursor_page_items`]).
+fn page_items(page: &Value, key: &str) -> Result<Vec<Value>> {
     page.get(key)
-        .or_else(|| page.get("result"))
+        .and_then(Value::as_array)
+        .or_else(|| page.get("result").and_then(Value::as_array))
+        .cloned()
+        .ok_or_else(|| anyhow!("unusable page from the API: no `{key}` or `result` array"))
+}
+
+/// The array a response must carry under `key`. Missing, `null` or not an
+/// array is an error: reading it as empty would tell the caller "nothing
+/// exists" (no duplicates, no results) on the strength of a malformed answer.
+fn required_array(v: &Value, key: &str, ctx: &str) -> Result<Vec<Value>> {
+    v.get(key)
         .and_then(Value::as_array)
         .cloned()
-        .unwrap_or_default()
+        .ok_or_else(|| anyhow!("{ctx}: no `{key}` array in the response"))
 }
 
 /// Timeouts for [`DriveApi`]'s HTTP client.
@@ -274,16 +285,38 @@ impl DriveApi {
     /// Turn a response into its JSON body, or into a typed [`ApiError`] that
     /// keeps the upstream status (a WebDAV/SFTP front-end forwards it to its
     /// own client instead of collapsing everything to 500).
+    ///
+    /// An empty success body reads as `Value::Null`, for the endpoints that
+    /// legitimately answer bodiless (deletes, renames, trash). A body that
+    /// can't be read in full (connection cut mid-body) or isn't JSON is an
+    /// error, never an empty success. Endpoints whose answer *is* the data use
+    /// [`Self::check_body`] instead.
     async fn check(resp: reqwest::Response, ctx: &str) -> Result<Value> {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = match resp.text().await {
+            Ok(text) => text,
+            Err(e) if status.is_success() => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("{ctx}: could not read the response body")))
+            }
+            Err(_) => String::new(),
+        };
         if !status.is_success() {
             return Err(ApiError::new(ctx, status, text).into());
         }
-        if text.is_empty() {
+        if text.trim().is_empty() {
             return Ok(Value::Null);
         }
-        Ok(serde_json::from_str(&text)?)
+        serde_json::from_str(&text).map_err(|e| anyhow!("{ctx}: response is not valid JSON: {e}"))
+    }
+
+    /// [`Self::check`] for an endpoint that must answer with data: an empty
+    /// (or `null`) body is an error rather than `Value::Null`.
+    async fn check_body(resp: reqwest::Response, ctx: &str) -> Result<Value> {
+        match Self::check(resp, ctx).await? {
+            Value::Null => Err(anyhow!("{ctx}: empty response from the API")),
+            v => Ok(v),
+        }
     }
 
     /// POST /auth/login -> (encrypted_salt (sKey), tfa_enabled)
@@ -295,7 +328,7 @@ impl DriveApi {
             .json(&json!({ "email": email }))
             .send_retry()
             .await?;
-        let v = Self::check(resp, "securityDetails").await?;
+        let v = Self::check_body(resp, "securityDetails").await?;
         let skey = v["sKey"]
             .as_str()
             .ok_or_else(|| anyhow!("no sKey in response: {v}"))?
@@ -323,7 +356,7 @@ impl DriveApi {
             .json(&body)
             .send_retry()
             .await?;
-        Self::check(resp, "loginAccess").await
+        Self::check_body(resp, "loginAccess").await
     }
 
     /// GET /users/refresh -> new session token (refreshUserCredentials).
@@ -352,7 +385,7 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        Self::check(resp, "refreshUserCredentials").await
+        Self::check_body(resp, "refreshUserCredentials").await
     }
 
     /// GET /users/usage -> space used, split drive / backups / total (bytes).
@@ -364,7 +397,7 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "spaceUsage").await?;
+        let v = Self::check_body(resp, "spaceUsage").await?;
         Ok(serde_json::from_value(v)?)
     }
 
@@ -377,8 +410,10 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "spaceLimit").await?;
-        Ok(v.get("maxSpaceBytes").and_then(|m| m.as_u64()).unwrap_or(0))
+        let v = Self::check_body(resp, "spaceLimit").await?;
+        v.get("maxSpaceBytes")
+            .and_then(|m| m.as_u64().or_else(|| m.as_f64().map(|f| f as u64)))
+            .ok_or_else(|| anyhow!("spaceLimit: no `maxSpaceBytes` in the response"))
     }
 
     /// GET /files/limits -> the plan's file limits: the per-upload size cap and
@@ -399,7 +434,7 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "getFileLimits").await?;
+        let v = Self::check_body(resp, "getFileLimits").await?;
         Ok(serde_json::from_value(v)?)
     }
 
@@ -439,7 +474,7 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "getFileMeta").await?;
+        let v = Self::check_body(resp, "getFileMeta").await?;
         Ok(serde_json::from_value(v)?)
     }
 
@@ -452,7 +487,7 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        Self::check(resp, "getFileMeta").await
+        Self::check_body(resp, "getFileMeta").await
     }
 
     /// GET /files/meta?path=... — resolve an absolute Drive path to a file in a
@@ -477,7 +512,7 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "getFileByPath").await?;
+        let v = Self::check_body(resp, "getFileByPath").await?;
         Ok(serde_json::from_value(v)?)
     }
 
@@ -494,7 +529,7 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "getFolderByPath").await?;
+        let v = Self::check_body(resp, "getFolderByPath").await?;
         Ok(serde_json::from_value(v)?)
     }
 
@@ -519,7 +554,7 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "getUserPublicKey").await?;
+        let v = Self::check_body(resp, "getUserPublicKey").await?;
         Ok(serde_json::from_value(v)?)
     }
 
@@ -554,7 +589,7 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "getFileVersions").await?;
+        let v = Self::check_body(resp, "getFileVersions").await?;
         Ok(serde_json::from_value(v)?)
     }
 
@@ -599,7 +634,7 @@ impl DriveApi {
             .json(&json!({}))
             .send_retry()
             .await?;
-        let v = Self::check(resp, "restoreFileVersion").await?;
+        let v = Self::check_body(resp, "restoreFileVersion").await?;
         Ok(serde_json::from_value(v)?)
     }
 
@@ -617,14 +652,21 @@ impl DriveApi {
     /// failure, not a normal error body. Callers must be ready to fall back to
     /// paginated listing, and shouldn't reach for this on an arbitrary folder.
     /// [`Self::get_folder_stats`] is a cheap way to gauge size beforehand.
-    pub async fn get_folder_tree(&self, token: &str, uuid: &str) -> Result<FolderTree> {
+    ///
+    /// **Dead endpoint:** the server now answers HTTP 410 `ENDPOINT_DEPRECATED`
+    /// for every account. Kept only so the public API doesn't break.
+    #[deprecated(
+        note = "`GET /folders/{uuid}/tree` answers HTTP 410 ENDPOINT_DEPRECATED; use `list_folder_subfolders`/`list_folder_subfiles` per folder"
+    )]
+    #[allow(deprecated)]
+    pub async fn get_folder_tree(&self, token: &str, uuid: &str) -> Result<crate::models::FolderTree> {
         let resp = self
             .client
             .get(self.url(&format!("/folders/{uuid}/tree")))
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "getFolderTree").await?;
+        let v = Self::check_body(resp, "getFolderTree").await?;
         // The subtree is wrapped: `{ "tree": { ... } }`.
         let tree = v
             .get("tree")
@@ -646,7 +688,7 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "getFolderStats").await?;
+        let v = Self::check_body(resp, "getFolderStats").await?;
         Ok(serde_json::from_value(v)?)
     }
 
@@ -678,12 +720,9 @@ impl DriveApi {
             .json(&json!({ "files": payload }))
             .send_retry()
             .await?;
-        let v = Self::check(resp, "checkDuplicateFiles").await?;
-        let list = v
-            .get("existentFiles")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(vec![]));
-        Ok(serde_json::from_value(list)?)
+        let v = Self::check_body(resp, "checkDuplicateFiles").await?;
+        let list = required_array(&v, "existentFiles", "checkDuplicateFiles")?;
+        Ok(serde_json::from_value(Value::Array(list))?)
     }
 
     /// POST /folders/content/{uuid}/folders/existence -> those of `names` that
@@ -706,11 +745,8 @@ impl DriveApi {
             .json(&json!({ "plainNames": names }))
             .send_retry()
             .await?;
-        let v = Self::check(resp, "checkDuplicateFolders").await?;
-        Ok(v.get("existentFolders")
-            .and_then(|f| f.as_array())
-            .cloned()
-            .unwrap_or_default())
+        let v = Self::check_body(resp, "checkDuplicateFolders").await?;
+        required_array(&v, "existentFolders", "checkDuplicateFolders")
     }
 
     /// GET /files/recents?limit=N -> the account's most recently modified
@@ -729,7 +765,7 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "getRecentFiles").await?;
+        let v = Self::check_body(resp, "getRecentFiles").await?;
         Ok(serde_json::from_value(v)?)
     }
 
@@ -743,10 +779,10 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "hasUploadedFiles").await?;
-        Ok(v.get("hasUploadedFiles")
-            .and_then(|h| h.as_bool())
-            .unwrap_or(false))
+        let v = Self::check_body(resp, "hasUploadedFiles").await?;
+        v.get("hasUploadedFiles")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| anyhow!("hasUploadedFiles: no `hasUploadedFiles` in the response"))
     }
 
     /// POST /fuzzy/{search} -> items whose name fuzzy-matches `query`, ranked
@@ -760,13 +796,21 @@ impl DriveApi {
     /// Workspace-aware: with a workspace active this searches that workspace's
     /// drive (`/workspaces/{id}/fuzzy/{search}`) rather than the personal one.
     /// The search term is percent-encoded, so a term containing `/`, `?` or `#`
-    /// can't corrupt the path.
+    /// can't corrupt the path. A term that is empty, `.` or `..` is refused
+    /// before sending: as a path segment URL parsing drops it or resolves it
+    /// to the parent (`%2E` counts as a dot too, so encoding can't help), and
+    /// the request would reach `/fuzzy/` or the API root instead.
     pub async fn global_search(
         &self,
         token: &str,
         query: &str,
         filters: &SearchFilters,
     ) -> Result<Vec<SearchResult>> {
+        if matches!(query, "" | "." | "..") {
+            return Err(anyhow!(
+                "globalSearch: the search term {query:?} can't be sent as a path segment"
+            ));
+        }
         let search = encode_segment(query);
         let path = match &self.workspace {
             Some((id, _)) => format!("/workspaces/{id}/fuzzy/{search}"),
@@ -779,12 +823,9 @@ impl DriveApi {
             .json(filters)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "globalSearch").await?;
-        let list = v
-            .get("data")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(vec![]));
-        Ok(serde_json::from_value(list)?)
+        let v = Self::check_body(resp, "globalSearch").await?;
+        let list = required_array(&v, "data", "globalSearch")?;
+        Ok(serde_json::from_value(Value::Array(list))?)
     }
 
     /// PUT /favorites/{item_type}/{uuid} -> mark a file or folder as a
@@ -852,8 +893,10 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "getFavorites").await?;
-        Ok(v.as_array().cloned().unwrap_or_default())
+        let v = Self::check_body(resp, "getFavorites").await?;
+        v.as_array()
+            .cloned()
+            .ok_or_else(|| anyhow!("getFavorites: expected an array, got {v}"))
     }
 
     /// [`Self::get_favorites`] for files, decoded into [`DriveFileData`] — the
@@ -886,7 +929,7 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        Self::check(resp, "getFolderAncestors").await
+        Self::check_body(resp, "getFolderAncestors").await
     }
 
     /// POST /files (createFileEntryByUuid), or POST /workspaces/{id}/files when a
@@ -943,7 +986,7 @@ impl DriveApi {
             .json(&body)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "createFileEntry").await?;
+        let v = Self::check_body(resp, "createFileEntry").await?;
         Ok(serde_json::from_value(v)?)
     }
 
@@ -951,6 +994,9 @@ impl DriveApi {
     /// same uuid/name/folder, swaps `fileId` + `size`). Mirrors og
     /// storage.replaceFile; avoids the 409 that createFileEntry raises for a
     /// duplicate name in the same folder.
+    ///
+    /// Sends no modification time, so the entry keeps its *previous*
+    /// `modificationTime`; use [`Self::replace_file_with_mtime`] to set it.
     pub async fn replace_file(
         &self,
         token: &str,
@@ -958,14 +1004,34 @@ impl DriveApi {
         file_id: &str,
         size: u64,
     ) -> Result<DriveFileData> {
+        self.replace_file_with_mtime(token, uuid, file_id, size, None)
+            .await
+    }
+
+    /// [`Self::replace_file`], also setting the entry's `modificationTime`
+    /// (same string format as [`Self::create_file_entry`]'s). The server
+    /// accepts the field on this request; without it a replaced file keeps the
+    /// old content's modification time. `None` leaves it out of the body.
+    pub async fn replace_file_with_mtime(
+        &self,
+        token: &str,
+        uuid: &str,
+        file_id: &str,
+        size: u64,
+        modification_time: Option<&str>,
+    ) -> Result<DriveFileData> {
+        let mut body = json!({ "fileId": file_id, "size": size });
+        if let Some(mtime) = modification_time {
+            body["modificationTime"] = json!(mtime);
+        }
         let resp = self
             .client
             .put(self.url(&format!("/files/{uuid}")))
             .headers(self.auth_headers(token)?)
-            .json(&json!({ "fileId": file_id, "size": size }))
+            .json(&body)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "replaceFile").await?;
+        let v = Self::check_body(resp, "replaceFile").await?;
         Ok(serde_json::from_value(v)?)
     }
 
@@ -988,6 +1054,10 @@ impl DriveApi {
     /// Note the uuid is NOT preserved on that path — the returned
     /// `DriveFileData` carries the new one, so callers holding a per-file uuid
     /// must adopt it instead of reusing what they passed in.
+    ///
+    /// `modification_time` only reaches the recreated entry: the in-place
+    /// branch keeps the old one, as [`Self::replace_file`] does. Use
+    /// [`Self::replace_file_or_recreate_with_mtime`] to set it on both.
     #[allow(clippy::too_many_arguments)]
     pub async fn replace_file_or_recreate(
         &self,
@@ -1002,8 +1072,57 @@ impl DriveApi {
         creation_time: &str,
         modification_time: &str,
     ) -> Result<DriveFileData> {
+        self.replace_or_recreate(
+            token, uuid, file_id, size, plain_name, file_type, folder_uuid, bucket,
+            creation_time, modification_time, false,
+        )
+        .await
+    }
+
+    /// [`Self::replace_file_or_recreate`] that also sends `modification_time`
+    /// on the in-place replace ([`Self::replace_file_with_mtime`]), so the
+    /// entry ends up with that modification time whichever branch runs.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn replace_file_or_recreate_with_mtime(
+        &self,
+        token: &str,
+        uuid: &str,
+        file_id: &str,
+        size: u64,
+        plain_name: &str,
+        file_type: &str,
+        folder_uuid: &str,
+        bucket: &str,
+        creation_time: &str,
+        modification_time: &str,
+    ) -> Result<DriveFileData> {
+        self.replace_or_recreate(
+            token, uuid, file_id, size, plain_name, file_type, folder_uuid, bucket,
+            creation_time, modification_time, true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn replace_or_recreate(
+        &self,
+        token: &str,
+        uuid: &str,
+        file_id: &str,
+        size: u64,
+        plain_name: &str,
+        file_type: &str,
+        folder_uuid: &str,
+        bucket: &str,
+        creation_time: &str,
+        modification_time: &str,
+        replace_sends_mtime: bool,
+    ) -> Result<DriveFileData> {
         if !file_id.is_empty() {
-            return self.replace_file(token, uuid, file_id, size).await;
+            let mtime = replace_sends_mtime.then_some(modification_time);
+            return self
+                .replace_file_with_mtime(token, uuid, file_id, size, mtime)
+                .await;
         }
         self.trash_items(token, json!([{ "uuid": uuid, "type": "file" }]))
             .await?;
@@ -1080,7 +1199,7 @@ impl DriveApi {
             .json(&body)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "createThumbnailEntry").await?;
+        let v = Self::check_body(resp, "createThumbnailEntry").await?;
         Ok(serde_json::from_value(v)?)
     }
 
@@ -1103,7 +1222,7 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        Self::check(resp, "getWorkspaceCredentials").await
+        Self::check_body(resp, "getWorkspaceCredentials").await
     }
 
     // ---- Workspace administration ----
@@ -1254,7 +1373,7 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "getSharingRoles").await?;
+        let v = Self::check_body(resp, "getSharingRoles").await?;
         Ok(serde_json::from_value(v)?)
     }
 
@@ -1267,15 +1386,11 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        let v = Self::check(resp, "getShareDomains").await?;
-        Ok(v.get("list")
-            .and_then(|l| l.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|d| d.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default())
+        let v = Self::check_body(resp, "getShareDomains").await?;
+        Ok(required_array(&v, "list", "getShareDomains")?
+            .iter()
+            .filter_map(|d| d.as_str().map(|s| s.to_string()))
+            .collect())
     }
 
     /// GET /sharings/files -> files the caller has shared. Paginated.
@@ -1476,7 +1591,7 @@ impl DriveApi {
             .headers(self.auth_headers(token)?)
             .send_retry()
             .await?;
-        Self::check(resp, "getFolderMeta").await
+        Self::check_body(resp, "getFolderMeta").await
     }
 
     /// One page of subfolders (returns `.folders`/`.result`). Personal endpoint is
@@ -1628,8 +1743,8 @@ impl DriveApi {
                     .headers(self.auth_headers(token)?)
                     .send_retry()
                     .await?;
-                let page = Self::check(resp, ctx).await?;
-                let raw = page_items(&page, key);
+                let page = Self::check_body(resp, ctx).await?;
+                let raw = page_items(&page, key)?;
                 let got = raw.len() as u32;
                 let next = (got >= OFFSET_PAGE_LIMIT).then(|| PageCursor::Offset(offset + got));
                 Ok(ListingPage {
@@ -1662,7 +1777,7 @@ impl DriveApi {
                     .headers(self.auth_headers(token)?)
                     .send_retry()
                     .await?;
-                let page = Self::check(resp, ctx).await?;
+                let page = Self::check_body(resp, ctx).await?;
                 Ok(ListingPage {
                     items: cursor_page_items(&page, key)?
                         .into_iter()
@@ -1699,7 +1814,13 @@ impl DriveApi {
             .json(&body)
             .send_retry()
             .await?;
-        Self::check(resp, "createFolder").await
+        let v = Self::check_body(resp, "createFolder").await?;
+        // The new uuid is what callers build on (as the parent of the next
+        // create); never let a reply without one pass as success.
+        match v.get("uuid").and_then(Value::as_str) {
+            Some(uuid) if !uuid.is_empty() => Ok(v),
+            _ => Err(anyhow!("createFolder: no folder uuid in the response")),
+        }
     }
 
     /// PATCH /folders/{uuid} — move folder into a destination folder.
@@ -1835,8 +1956,8 @@ impl DriveApi {
                     .headers(self.auth_headers(token)?)
                     .send_retry()
                     .await?;
-                let page = Self::check(resp, "getTrashPaginated").await?;
-                let items = page_items(&page, key);
+                let page = Self::check_body(resp, "getTrashPaginated").await?;
+                let items = page_items(&page, key)?;
                 let got = items.len() as u32;
                 // The workspace trash endpoint has been seen to return short
                 // pages mid-listing, so only an empty page ends it (as before).
@@ -1860,7 +1981,7 @@ impl DriveApi {
                     .headers(self.auth_headers(token)?)
                     .send_retry()
                     .await?;
-                let page = Self::check(resp, "getTrashSync").await?;
+                let page = Self::check_body(resp, "getTrashSync").await?;
                 Ok(ListingPage {
                     items: cursor_page_items(&page, key)?,
                     next: next_cursor(&page)?,
@@ -1961,7 +2082,7 @@ impl DriveApi {
             .json(&json!({ "deviceName": name }))
             .send_retry()
             .await?;
-        Self::check(resp, "createBackupDevice").await
+        Self::check_body(resp, "createBackupDevice").await
     }
 
     /// PATCH /backup/deviceAsFolder/{uuid} — rename a backup device.
@@ -2288,5 +2409,241 @@ mod tests {
         assert_eq!(hit.rank, None);
         assert!(hit.item.is_none());
         assert_eq!(hit.item_type, "folder");
+    }
+
+    /// Serves raw HTTP responses (status line onwards, written verbatim) on
+    /// sequential connections and records each request as (request line, body).
+    #[allow(clippy::type_complexity)]
+    fn raw_server(responses: Vec<String>) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            for resp in responses {
+                let Ok((mut stream, _)) = listener.accept() else { return };
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_millis(1000)))
+                    .ok();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                        let cl: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= pos + 4 + cl {
+                            let line = String::from_utf8_lossy(&buf[..pos])
+                                .lines()
+                                .next()
+                                .unwrap_or_default()
+                                .to_string();
+                            let body = String::from_utf8_lossy(&buf[pos + 4..pos + 4 + cl]).to_string();
+                            seen2.lock().unwrap().push((line, body));
+                            break;
+                        }
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn ok_json(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// A 200 that promises more bytes than it sends, then closes: the body
+    /// read fails part-way.
+    fn truncated(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len() + 50
+        )
+    }
+
+    fn no_content() -> String {
+        "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string()
+    }
+
+    #[tokio::test]
+    async fn truncated_2xx_body_is_an_error_not_empty_success() {
+        let (base, _) = raw_server(vec![truncated(r#"{"existentFiles":[{"uuid""#)]);
+        let r = api_at(base, None)
+            .check_duplicate_files("tok", "p", &[("notes", "txt")])
+            .await;
+        assert!(r.is_err(), "{r:?}");
+
+        let (base, _) = raw_server(vec![truncated(r#"{"uuid":"abc"#)]);
+        let r = api_at(base, None).create_folder("tok", "docs", "p").await;
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn empty_or_incomplete_2xx_body_is_an_error_where_a_body_is_required() {
+        let api = |base| api_at(base, None);
+        let (b, _) = raw_server(vec![ok_json("")]);
+        assert!(api(b).check_duplicate_files("tok", "p", &[("n", "txt")]).await.is_err());
+        let (b, _) = raw_server(vec![ok_json("{}")]);
+        assert!(api(b).check_duplicate_files("tok", "p", &[("n", "txt")]).await.is_err());
+        let (b, _) = raw_server(vec![ok_json("")]);
+        assert!(api(b).check_duplicate_folders("tok", "p", &["n"]).await.is_err());
+        for body in ["", "{}", r#"{"uuid":""}"#, r#"{"uuid":null}"#, "not json"] {
+            let (b, _) = raw_server(vec![ok_json(body)]);
+            let r = api(b).create_folder("tok", "docs", "p").await;
+            assert!(r.is_err(), "create_folder {body:?}: {r:?}");
+        }
+        let (b, _) = raw_server(vec![ok_json("")]);
+        assert!(api(b).space_limit("tok").await.is_err());
+        let (b, _) = raw_server(vec![ok_json("{}")]);
+        assert!(api(b).has_uploaded_files("tok").await.is_err());
+        let (b, _) = raw_server(vec![ok_json("{}")]);
+        assert!(api(b).global_search("tok", "q", &SearchFilters::default()).await.is_err());
+        let (b, _) = raw_server(vec![ok_json("")]);
+        assert!(api(b).get_folder_meta("tok", "u").await.is_err());
+        let (b, _) = raw_server(vec![ok_json("")]);
+        assert!(api(b).get_favorites("tok", "file", 50, 0, None, None).await.is_err());
+        let (b, _) = raw_server(vec![ok_json("{}")]);
+        assert!(api(b).get_share_domains("tok").await.is_err());
+        let (b, _) = raw_server(vec![ok_json("")]);
+        assert!(api(b).refresh_user_credentials("tok").await.is_err());
+        // Workspace listings: an empty page body must not read as "folder empty".
+        let (b, _) = raw_server(vec![ok_json("")]);
+        assert!(api_at(b, Some(("ws", "t"))).list_folder_subfiles("tok", "p").await.is_err());
+        let (b, _) = raw_server(vec![ok_json("")]);
+        assert!(api_at(b, Some(("ws", "t"))).list_trash("tok", "files").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn create_folder_returns_the_record_with_its_uuid() {
+        let (b, _) = raw_server(vec![ok_json(r#"{"uuid":"new","plainName":"docs"}"#)]);
+        let v = api_at(b, None).create_folder("tok", "docs", "p").await.unwrap();
+        assert_eq!(v["uuid"], "new");
+    }
+
+    #[tokio::test]
+    async fn bodiless_success_still_works() {
+        let api = |base| api_at(base, None);
+        let (b, _) = raw_server(vec![ok_json(""), no_content()]);
+        let a = api(b);
+        a.trash_items("tok", serde_json::json!([])).await.unwrap();
+        a.rename_file("tok", "u", "n", "txt").await.unwrap();
+        let (b, _) = raw_server(vec![no_content(), ok_json(""), no_content(), ok_json("")]);
+        let a = api(b);
+        a.delete_file("tok", "u").await.unwrap();
+        a.rename_folder("tok", "u", "n").await.unwrap();
+        assert!(a.mark_favorite("tok", "file", "u").await.unwrap());
+        assert!(!a.unmark_favorite("tok", "file", "u").await.unwrap());
+        // Documented as answering 200 with an empty body on an account with no workspace.
+        let (b, _) = raw_server(vec![ok_json("")]);
+        assert!(api(b).get_workspaces("tok").await.unwrap().is_null());
+    }
+
+    #[tokio::test]
+    async fn search_rejects_dot_segment_terms_before_sending() {
+        for term in [".", "..", ""] {
+            let (b, seen) = raw_server(vec![ok_json(r#"{"data":[]}"#)]);
+            let err = api_at(b, None)
+                .global_search("tok", term, &SearchFilters::default())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("search term"), "{term:?}: {err}");
+            assert!(seen.lock().unwrap().is_empty(), "{term:?} reached the server");
+        }
+    }
+
+    #[tokio::test]
+    async fn search_term_arrives_as_one_intact_segment() {
+        let term = "a/b?c#d%e\\f g é... %2E ..";
+        for ws in [None, Some(("ws", "t"))] {
+            let (b, seen) = raw_server(vec![ok_json(r#"{"data":[]}"#)]);
+            api_at(b, ws)
+                .global_search("tok", term, &SearchFilters::default())
+                .await
+                .unwrap();
+            let line = seen.lock().unwrap()[0].0.clone();
+            let prefix = if ws.is_some() { "POST /workspaces/ws/fuzzy/" } else { "POST /fuzzy/" };
+            let seg = line
+                .strip_prefix(prefix)
+                .and_then(|r| r.strip_suffix(" HTTP/1.1"))
+                .unwrap_or_else(|| panic!("{line}"));
+            assert!(!seg.contains('/') && !seg.contains('?') && !seg.contains('#'), "{seg}");
+            // Percent-decode the segment and compare with the original term.
+            let bytes = seg.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' {
+                    out.push(u8::from_str_radix(&seg[i + 1..i + 3], 16).unwrap());
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            assert_eq!(String::from_utf8(out).unwrap(), term);
+        }
+    }
+
+    #[tokio::test]
+    async fn replace_sends_modification_time_like_create_and_omits_it_when_none() {
+        let mtime = "2026-02-03T04:05:06.000Z";
+        let file = r#"{"uuid":"u","fileId":"f","size":3}"#;
+        let (b, seen) = raw_server(vec![ok_json(file), ok_json(file), ok_json(file)]);
+        let api = api_at(b, None);
+        api.create_file_entry("tok", "n", "txt", 3, "p", "f", "bkt", mtime, mtime)
+            .await
+            .unwrap();
+        api.replace_file_with_mtime("tok", "u", "f2", 3, Some(mtime)).await.unwrap();
+        api.replace_file_with_mtime("tok", "u", "f3", 3, None).await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        let body = |i: usize| serde_json::from_str::<serde_json::Value>(&seen[i].1).unwrap();
+        assert_eq!(seen[1].0, "PUT /files/u HTTP/1.1");
+        assert_eq!(body(1)["modificationTime"], body(0)["modificationTime"]);
+        assert_eq!(body(1)["modificationTime"], mtime);
+        assert_eq!(body(1)["fileId"], "f2");
+        assert!(body(2).get("modificationTime").is_none(), "{}", seen[2].1);
+
+        // The old method is unchanged on the wire.
+        let (b, seen) = raw_server(vec![ok_json(file)]);
+        api_at(b, None).replace_file("tok", "u", "f", 3).await.unwrap();
+        assert!(!seen.lock().unwrap()[0].1.contains("modificationTime"));
+    }
+
+    #[tokio::test]
+    async fn replace_or_recreate_with_mtime_sends_it_on_both_branches() {
+        let mtime = "2026-02-03T04:05:06.000Z";
+        let file = r#"{"uuid":"u","fileId":"f","size":3}"#;
+        // In place.
+        let (b, seen) = raw_server(vec![ok_json(file)]);
+        api_at(b, None)
+            .replace_file_or_recreate_with_mtime("tok", "u", "f", 3, "n", "txt", "p", "bkt", mtime, mtime)
+            .await
+            .unwrap();
+        let put = seen.lock().unwrap()[0].clone();
+        assert_eq!(put.0, "PUT /files/u HTTP/1.1");
+        assert!(put.1.contains(&format!(r#""modificationTime":"{mtime}""#)), "{}", put.1);
+        // Zero-byte: trash, then create carrying the mtime.
+        let (b, seen) = raw_server(vec![ok_json(""), ok_json(r#"{"uuid":"new","size":0}"#)]);
+        let d = api_at(b, None)
+            .replace_file_or_recreate_with_mtime("tok", "u", "", 0, "n", "txt", "p", "bkt", mtime, mtime)
+            .await
+            .unwrap();
+        assert_eq!(d.uuid, "new");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[1].0, "POST /files HTTP/1.1");
+        assert!(seen[1].1.contains(&format!(r#""modificationTime":"{mtime}""#)), "{}", seen[1].1);
     }
 }
