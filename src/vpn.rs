@@ -173,7 +173,7 @@ impl VpnApi {
             Err(_) => String::new(),
         };
         if !status.is_success() {
-            return Err(ApiError::new(ctx, status, text).into());
+            return Err(ApiError::vpn(ctx, status, text).into());
         }
         if text.is_empty() {
             return Ok(Value::Null);

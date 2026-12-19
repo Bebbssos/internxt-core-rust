@@ -129,15 +129,78 @@ fn query_string(pairs: &[(&str, &str)]) -> String {
     format!("?{}", parts.join("&"))
 }
 
-/// The items array of an offset-paginated (workspace) response under `key`,
-/// falling back to `result`, the workspace endpoints' envelope. Neither being
-/// an array is an unusable page, not an empty one (see [`cursor_page_items`]).
+/// The items of an offset-paginated (workspace) page. Accepted shapes, in
+/// order: an array under `key`; an array under `result` (the workspace
+/// endpoints' envelope); a bare top-level array; an object whose `key` is
+/// present but `null` (an empty page). Anything else is an unusable page, not
+/// an empty one (see [`cursor_page_items`]); the error names the top-level
+/// keys seen (never their values) to help diagnose a new shape.
 fn page_items(page: &Value, key: &str) -> Result<Vec<Value>> {
-    page.get(key)
+    if let Some(items) = page
+        .get(key)
         .and_then(Value::as_array)
         .or_else(|| page.get("result").and_then(Value::as_array))
-        .cloned()
-        .ok_or_else(|| anyhow!("unusable page from the API: no `{key}` or `result` array"))
+        .or_else(|| page.as_array())
+    {
+        return Ok(items.clone());
+    }
+    if page.get(key).is_some_and(Value::is_null) {
+        return Ok(Vec::new());
+    }
+    let seen = match page.as_object() {
+        Some(obj) => {
+            let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+            format!("top-level keys [{}]", keys.join(", "))
+        }
+        None => format!("a JSON {}", json_kind(page)),
+    };
+    Err(anyhow!(
+        "unusable page from the API: no `{key}` or `result` array (got {seen})"
+    ))
+}
+
+/// `maxSpaceBytes` of a `/users/limit` reply. Like the sizes elsewhere in this
+/// API (see [`crate::models::SizeField`]) it may arrive as a number or as a
+/// numeric string; both are accepted. Absent, `null`, negative or any other
+/// type is an error — reading it as 0 would report a zero-byte plan.
+fn parse_space_limit(v: &Value) -> Result<u64> {
+    let m = v
+        .get("maxSpaceBytes")
+        .ok_or_else(|| anyhow!("spaceLimit: no `maxSpaceBytes` in the response"))?;
+    let parsed = match m {
+        Value::Null => return Err(anyhow!("spaceLimit: `maxSpaceBytes` is null in the response")),
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)),
+        Value::String(s) => {
+            let s = s.trim();
+            s.parse::<u64>().ok().or_else(|| {
+                s.parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f as u64)
+            })
+        }
+        _ => None,
+    };
+    parsed.ok_or_else(|| {
+        anyhow!(
+            "spaceLimit: `maxSpaceBytes` is not a byte count (got a JSON {})",
+            json_kind(m)
+        )
+    })
+}
+
+/// The JSON type name of `v`, for error messages that must not echo values.
+fn json_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 /// The array a response must carry under `key`. Missing, `null` or not an
@@ -411,9 +474,7 @@ impl DriveApi {
             .send_retry()
             .await?;
         let v = Self::check_body(resp, "spaceLimit").await?;
-        v.get("maxSpaceBytes")
-            .and_then(|m| m.as_u64().or_else(|| m.as_f64().map(|f| f as u64)))
-            .ok_or_else(|| anyhow!("spaceLimit: no `maxSpaceBytes` in the response"))
+        parse_space_limit(&v)
     }
 
     /// GET /files/limits -> the plan's file limits: the per-upload size cap and
@@ -2320,6 +2381,74 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0], "GET /workspaces/ws/trash?offset=0&limit=50&type=file HTTP/1.1");
         assert_eq!(seen[1], "GET /workspaces/ws/trash?offset=2&limit=50&type=file HTTP/1.1");
+    }
+
+    /// Workspace pages (never verified against a live workspace) accept every
+    /// plausible shape, but garbage is still an error naming the keys seen.
+    #[tokio::test]
+    async fn workspace_page_shapes() {
+        let item = r#"{"uuid":"a","status":"EXISTS"}"#;
+        for (body, want) in [
+            (format!(r#"{{"files":[{item}]}}"#), 1),
+            (format!(r#"{{"result":[{item}]}}"#), 1),
+            (format!("[{item}]"), 1),
+            (r#"{"files":null}"#.to_string(), 0),
+        ] {
+            let body: &'static str = Box::leak(body.into_boxed_str());
+            let (base, _) = recording_server(vec![body]);
+            let items = api_at(base, Some(("ws", "t")))
+                .list_folder_subfiles("tok", "p")
+                .await
+                .unwrap_or_else(|e| panic!("{body}: {e:#}"));
+            assert_eq!(items.len(), want, "{body}");
+        }
+        for (body, keys) in [
+            (r#"{"files":"x","other":"value-not-key"}"#, Some("[files, other]")),
+            (r#"{"result":null}"#, Some("[result]")),
+            ("42", None),
+        ] {
+            let (base, _) = recording_server(vec![body]);
+            let err = api_at(base, Some(("ws", "t")))
+                .list_folder_subfiles("tok", "p")
+                .await
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("unusable page"), "{body}: {msg}");
+            assert!(!msg.contains("value-not-key"), "{body}: values leaked: {msg}");
+            if let Some(keys) = keys {
+                assert!(msg.contains(keys), "{body}: {msg}");
+            }
+        }
+        // The trash pages take the same shapes.
+        let (base, _) = recording_server(vec![r#"[{"uuid":"a"}]"#, r#"{"files":null}"#]);
+        let items = api_at(base, Some(("ws", "t"))).list_trash("tok", "files").await.unwrap();
+        assert_eq!(items.len(), 1);
+    }
+
+    /// `maxSpaceBytes` may be a number or a numeric string; absent, null or
+    /// non-numeric is an error, never a 0-byte plan.
+    #[tokio::test]
+    async fn space_limit_accepts_number_or_numeric_string() {
+        for (body, want) in [
+            (r#"{"maxSpaceBytes":1099511627776}"#, 1099511627776u64),
+            (r#"{"maxSpaceBytes":"1099511627776"}"#, 1099511627776),
+            (r#"{"maxSpaceBytes":2.0e9}"#, 2_000_000_000),
+        ] {
+            let (base, _) = recording_server(vec![body]);
+            let got = api_at(base, None).space_limit("tok").await;
+            assert_eq!(got.unwrap_or_else(|e| panic!("{body}: {e:#}")), want, "{body}");
+        }
+        for (body, needle) in [
+            ("{}", "no `maxSpaceBytes`"),
+            (r#"{"maxSpaceBytes":null}"#, "is null"),
+            (r#"{"maxSpaceBytes":"lots"}"#, "not a byte count"),
+            (r#"{"maxSpaceBytes":-1}"#, "not a byte count"),
+            (r#"{"maxSpaceBytes":true}"#, "not a byte count"),
+        ] {
+            let (base, _) = recording_server(vec![body]);
+            let err = api_at(base, None).space_limit("tok").await.unwrap_err();
+            assert!(err.to_string().contains(needle), "{body}: {err:#}");
+        }
     }
 
     #[tokio::test]

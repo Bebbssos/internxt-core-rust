@@ -101,7 +101,7 @@ async fn upload_single<R>(
     net: &NetworkApi,
     bucket: &str,
     size: u64,
-    reader: R,
+    mut reader: R,
     key: &[u8; 32],
     iv: &[u8],
     index: &[u8],
@@ -110,19 +110,17 @@ async fn upload_single<R>(
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
-    let start = net.start_upload(bucket, size, 1).await?;
-    let slot = start
-        .uploads
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("no upload slot returned"))?;
-    let url = slot.url.ok_or_else(|| anyhow!("no upload url returned"))?;
-
     let hasher = Arc::new(Mutex::new(Sha256::new()));
     // Plaintext bytes the reader actually delivered. The declared `size` is
     // what the storage slot and the Drive entry are created with, so the
     // source has to match it exactly (see `source_size_mismatch`).
     let read_total = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // The byte count at which the body stream itself saw the source disagree
+    // with `size` (EOF short of it, or data past it). Only a mismatch the
+    // stream detected is reported as one: a PUT that fails before the body
+    // was fully read (connection refused, an early 403/5xx) leaves this empty
+    // and keeps its own error, which callers classify for retries.
+    let mismatch: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
     // The reader's own failure, kept so it is reported as-is rather than as
     // the size mismatch it also causes.
     let read_err: Arc<Mutex<Option<std::io::Error>>> = Arc::new(Mutex::new(None));
@@ -134,16 +132,51 @@ where
         hasher: Arc<Mutex<Sha256>>,
         pb: Arc<dyn ProgressSink>,
         read_total: Arc<std::sync::atomic::AtomicU64>,
+        mismatch: Arc<Mutex<Option<u64>>>,
         read_err: Arc<Mutex<Option<std::io::Error>>>,
         size: u64,
         done: bool,
     }
+    impl<R> St<R> {
+        fn fail_mismatch(&mut self, total: u64) -> std::io::Error {
+            self.done = true;
+            *self.mismatch.lock().unwrap() = Some(total);
+            std::io::Error::other(source_size_mismatch(self.size, total).to_string())
+        }
+        fn fail_read(&mut self, e: std::io::Error) -> std::io::Error {
+            self.done = true;
+            let copy = std::io::Error::new(e.kind(), e.to_string());
+            *self.read_err.lock().unwrap() = Some(e);
+            copy
+        }
+    }
+
+    // An empty body is never polled, so a zero-size upload checks up front
+    // that the source really is empty.
+    if size == 0 {
+        let mut probe = [0u8; 1];
+        match reader.read(&mut probe).await {
+            Ok(0) => {}
+            Ok(n) => return Err(source_size_mismatch(0, n as u64)),
+            Err(e) => return Err(anyhow::Error::new(e).context("reading upload source")),
+        }
+    }
+
+    let start = net.start_upload(bucket, size, 1).await?;
+    let slot = start
+        .uploads
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("no upload slot returned"))?;
+    let url = slot.url.ok_or_else(|| anyhow!("no upload url returned"))?;
+
     let st = St {
         reader,
         ctr: Ctr::new(key, iv),
         hasher: hasher.clone(),
         pb: pb.clone(),
         read_total: read_total.clone(),
+        mismatch: mismatch.clone(),
         read_err: read_err.clone(),
         size,
         done: false,
@@ -161,7 +194,7 @@ where
                 st.done = true;
                 let total = st.read_total.load(std::sync::atomic::Ordering::SeqCst);
                 if total < st.size {
-                    let e = std::io::Error::other(source_size_mismatch(st.size, total).to_string());
+                    let e = st.fail_mismatch(total);
                     return Some((Err(e), st));
                 }
                 None
@@ -171,9 +204,26 @@ where
                     + n as u64;
                 if total > st.size {
                     // Never send bytes past the declared size.
-                    st.done = true;
-                    let e = std::io::Error::other(source_size_mismatch(st.size, total).to_string());
+                    let e = st.fail_mismatch(total);
                     return Some((Err(e), st));
+                }
+                if total == st.size {
+                    // With `Content-Length: size` the transport stops polling
+                    // once it has `size` bytes, so an overrun starting right
+                    // here would go unseen: probe for one more byte before
+                    // handing over the last chunk.
+                    let mut probe = [0u8; 1];
+                    match st.reader.read(&mut probe).await {
+                        Ok(0) => st.done = true,
+                        Ok(extra) => {
+                            let e = st.fail_mismatch(total + extra as u64);
+                            return Some((Err(e), st));
+                        }
+                        Err(e) => {
+                            let e = st.fail_read(e);
+                            return Some((Err(e), st));
+                        }
+                    }
                 }
                 buf.truncate(n);
                 st.ctr.apply(&mut buf);
@@ -182,10 +232,8 @@ where
                 Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), st))
             }
             Err(e) => {
-                st.done = true;
-                let copy = std::io::Error::new(e.kind(), e.to_string());
-                *st.read_err.lock().unwrap() = Some(e);
-                Some((Err(copy), st))
+                let e = st.fail_read(e);
+                Some((Err(e), st))
             }
         }
     });
@@ -194,14 +242,19 @@ where
     if let Some(e) = read_err.lock().unwrap().take() {
         return Err(anyhow::Error::new(e).context("reading upload source"));
     }
-    // Checked before the PUT result: a size mismatch is the root cause of
-    // the transport error it provokes, and must fail even if the PUT somehow
-    // went through.
+    // A mismatch the body detected is the root cause of the PUT failure it
+    // provokes, so it wins over the PUT's error.
+    if let Some(total) = *mismatch.lock().unwrap() {
+        return Err(source_size_mismatch(size, total));
+    }
+    // Otherwise the PUT's own error (already URL-redacted) is the real one.
+    put?;
+    // Defensive: a PUT can only succeed having consumed exactly `size` bytes,
+    // and the body has then also probed for EOF. Never finish otherwise.
     let total = read_total.load(std::sync::atomic::Ordering::SeqCst);
     if total != size {
         return Err(source_size_mismatch(size, total));
     }
-    put?;
 
     let digest = hasher.lock().unwrap().clone().finalize();
     let hash = hex::encode(crypto::ripemd160(&digest));
@@ -589,13 +642,10 @@ pub async fn create_folder_with_retry(
 ) -> Result<Option<String>> {
     for attempt in 0..=FOLDER_CREATE_RETRIES {
         match api.create_folder(token, name, parent_uuid).await {
-            // `create_folder` already turns a reply without a uuid into an
-            // error, which takes the retry below (where a folder that was in
-            // fact created resolves via "already exists"). Never `""` here.
-            Ok(v) => match v["uuid"].as_str() {
-                Some(uuid) if !uuid.is_empty() => return Ok(Some(uuid.to_string())),
-                _ => return Err(anyhow!("createFolder: no folder uuid in the response")),
-            },
+            // `create_folder` only returns `Ok` with a non-empty uuid; a reply
+            // without one is an error, which takes the retry below (where a
+            // folder that was in fact created resolves via "already exists").
+            Ok(v) => return Ok(v["uuid"].as_str().map(str::to_string)),
             Err(e) => {
                 if e.to_string().to_lowercase().contains("already exists") {
                     return find_existing_folder(api, token, parent_uuid, name).await;
@@ -1248,24 +1298,169 @@ mod tests {
         let reader = SliceReader { data: vec![1u8; 1000], pos: 0 };
         let res = upload_single(&net, "bucket", 3000, reader, &key, &iv, &index, &noop_sink()).await;
         let err = res.expect_err("short single-part source must fail");
+        assert!(err.to_string().contains("ended early: read 1000 of 3000"), "{err:#}");
         assert_no_secret(&err);
         assert_eq!(*log.finishes.lock().unwrap(), 0);
     }
 
-    /// A single-part source longer than declared must fail, not be truncated.
+    /// A reader handing out fixed pieces, one per `poll_read`, so a test
+    /// controls exactly where read boundaries fall.
+    struct PieceReader {
+        pieces: Vec<Vec<u8>>,
+        i: usize,
+    }
+
+    impl AsyncRead for PieceReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.i < self.pieces.len() {
+                let i = self.i;
+                let n = self.pieces[i].len().min(buf.remaining());
+                buf.put_slice(&self.pieces[i][..n]);
+                self.pieces[i].drain(..n);
+                if self.pieces[i].is_empty() {
+                    self.i += 1;
+                }
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A single-part source longer than declared must fail, not be truncated —
+    /// both when the overrun is inside a read and when it starts exactly on a
+    /// read boundary (with `Content-Length: size` the transport stops polling
+    /// the body once it has `size` bytes, so the extra read is never made
+    /// unless the body probes for it).
     #[tokio::test]
     async fn single_long_source_fails() {
+        let _guard = ENV_LOCK.lock().await;
+        let shapes: [(&str, Vec<Vec<u8>>); 2] = [
+            ("in-chunk", vec![vec![1u8; 5000]]),
+            ("on-boundary", vec![vec![1u8; 3000], vec![2u8; 2000]]),
+        ];
+        for (shape, pieces) in shapes {
+            let (base, log) = upload_mock(|_| (200, 0));
+            unsafe { std::env::set_var("NETWORK_URL", &base) };
+            let net = NetworkApi::new("bridge-user", "user-id");
+            unsafe { std::env::remove_var("NETWORK_URL") };
+            let (key, iv, index) = test_key_iv();
+            let reader = PieceReader { pieces, i: 0 };
+            let res = upload_single(&net, "bucket", 3000, reader, &key, &iv, &index, &noop_sink()).await;
+            let err = res.expect_err(&format!("{shape}: long single-part source must fail"));
+            assert!(err.to_string().contains("larger than its declared size"), "{shape}: {err:#}");
+            assert_no_secret(&err);
+            assert_eq!(*log.finishes.lock().unwrap(), 0, "{shape}: finish must not be called");
+        }
+    }
+
+    /// A zero-size upload whose source turns out not to be empty must fail
+    /// too, even though an empty body is never polled.
+    #[tokio::test]
+    async fn single_zero_size_with_data_fails() {
         let _guard = ENV_LOCK.lock().await;
         let (base, log) = upload_mock(|_| (200, 0));
         unsafe { std::env::set_var("NETWORK_URL", &base) };
         let net = NetworkApi::new("bridge-user", "user-id");
         unsafe { std::env::remove_var("NETWORK_URL") };
         let (key, iv, index) = test_key_iv();
-        let reader = SliceReader { data: vec![1u8; 5000], pos: 0 };
-        let res = upload_single(&net, "bucket", 3000, reader, &key, &iv, &index, &noop_sink()).await;
-        let err = res.expect_err("long single-part source must fail");
-        assert_no_secret(&err);
+        let reader = SliceReader { data: vec![1u8; 10], pos: 0 };
+        let res = upload_single(&net, "bucket", 0, reader, &key, &iv, &index, &noop_sink()).await;
+        let err = res.expect_err("non-empty source declared empty must fail");
+        assert!(err.to_string().contains("larger than its declared size"), "{err:#}");
         assert_eq!(*log.finishes.lock().unwrap(), 0);
+
+        // An exactly-sized source still goes through.
+        let reader = SliceReader { data: vec![1u8; 3000], pos: 0 };
+        let id = upload_single(&net, "bucket", 3000, reader, &key, &iv, &index, &noop_sink()).await;
+        assert_eq!(id.unwrap(), "finished-id");
+    }
+
+    /// Bridge mock whose single upload slot points at `storage` (base URL).
+    fn bridge_mock_with_storage(storage: String) -> String {
+        mock_http(move |req| {
+            if req.path.contains("/files/start") {
+                Resp::new(
+                    200,
+                    format!(
+                        r#"{{"uploads":[{{"uuid":"u","url":"{storage}/obj?{SECRET_QUERY}","urls":null,"UploadId":null}}]}}"#
+                    ),
+                )
+            } else {
+                Resp::new(200, r#"{"id":"x"}"#)
+            }
+        })
+    }
+
+    /// A PUT that fails before reading the whole body (here: connection
+    /// refused) is a transport failure, not a short source: the reqwest error
+    /// must stay in the chain so callers can classify it as retryable.
+    #[tokio::test]
+    async fn single_put_connection_refused_keeps_transport_error() {
+        let _guard = ENV_LOCK.lock().await;
+        // Port 1 on localhost: connection refused.
+        let base = bridge_mock_with_storage("http://127.0.0.1:1".to_string());
+        unsafe { std::env::set_var("NETWORK_URL", &base) };
+        let net = NetworkApi::new("bridge-user", "user-id");
+        unsafe { std::env::remove_var("NETWORK_URL") };
+        let (key, iv, index) = test_key_iv();
+        let reader = SliceReader { data: vec![1u8; 3000], pos: 0 };
+        let err = upload_single(&net, "bucket", 3000, reader, &key, &iv, &index, &noop_sink())
+            .await
+            .unwrap_err();
+        assert!(!format!("{err:#}").contains("ended early"), "{err:#}");
+        assert!(
+            err.chain().any(|e| e.downcast_ref::<reqwest::Error>().is_some()),
+            "reqwest error lost: {err:#}"
+        );
+        assert_no_secret(&err);
+    }
+
+    /// Storage answering 403 before reading the body must surface as the
+    /// `ApiError` with that status, not as a source-size problem.
+    #[tokio::test]
+    async fn single_put_early_status_keeps_api_error() {
+        let _guard = ENV_LOCK.lock().await;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let storage = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut b = [0u8; 1024];
+                let _ = stream.read(&mut b);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+                // Keep the connection open WITHOUT reading the body (closing
+                // with unread data would reset it and lose the response),
+                // then drain so the eventual close is clean.
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).ok();
+                while matches!(stream.read(&mut b), Ok(n) if n > 0) {}
+            }
+        });
+        let base = bridge_mock_with_storage(storage);
+        unsafe { std::env::set_var("NETWORK_URL", &base) };
+        let net = NetworkApi::new("bridge-user", "user-id");
+        unsafe { std::env::remove_var("NETWORK_URL") };
+        let (key, iv, index) = test_key_iv();
+        // Large enough that the body can't all fit in socket buffers before
+        // the 403 arrives.
+        let size = 30 * 1024 * 1024usize;
+        let reader = SliceReader { data: vec![1u8; size], pos: 0 };
+        let err = upload_single(&net, "bucket", size as u64, reader, &key, &iv, &index, &noop_sink())
+            .await
+            .unwrap_err();
+        assert!(!format!("{err:#}").contains("ended early"), "{err:#}");
+        let status = err
+            .chain()
+            .find_map(|e| e.downcast_ref::<crate::error::ApiError>())
+            .map(|a| a.status_code());
+        assert_eq!(status, Some(403), "{err:#}");
+        assert_no_secret(&err);
     }
 
     /// Finding: after part 1 failed, every remaining part was still read,
@@ -1478,6 +1673,8 @@ mod tests {
     /// signature query string included.
     #[tokio::test]
     async fn storage_errors_do_not_leak_presigned_query() {
+        // `NetworkApi::new` reads `NETWORK_URL`, which neighbouring tests set.
+        let _guard = ENV_LOCK.lock().await;
         // Port 1 on localhost: connection refused, so reqwest's error carries the URL.
         let url = format!("http://127.0.0.1:1/bucket/object?{SECRET_QUERY}");
         let net = NetworkApi::new("bridge-user", "user-id");

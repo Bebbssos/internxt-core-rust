@@ -156,7 +156,7 @@ impl NetworkApi {
             .await?;
         let (status, text) = (resp.status(), resp.text().await.unwrap_or_default());
         if !status.is_success() {
-            return Err(ApiError::new("startUpload", status, text).into());
+            return Err(ApiError::bridge("startUpload", status, text).into());
         }
         Ok(serde_json::from_str(&text)?)
     }
@@ -258,7 +258,7 @@ impl NetworkApi {
             .await?;
         let (status, text) = (resp.status(), resp.text().await.unwrap_or_default());
         if !status.is_success() {
-            return Err(ApiError::new("finishUpload", status, text).into());
+            return Err(ApiError::bridge("finishUpload", status, text).into());
         }
         Ok(serde_json::from_str(&text)?)
     }
@@ -274,7 +274,7 @@ impl NetworkApi {
         let resp = self.client.get(url).headers(headers).send_retry().await?;
         let (status, text) = (resp.status(), resp.text().await.unwrap_or_default());
         if !status.is_success() {
-            return Err(ApiError::new("getDownloadLinks", status, text).into());
+            return Err(ApiError::bridge("getDownloadLinks", status, text).into());
         }
         Ok(serde_json::from_str(&text)?)
     }
@@ -285,7 +285,7 @@ impl NetworkApi {
         if !resp.status().is_success() {
             // The body is left unread here: a stalled shard GET must not turn
             // the error path into a second wait. The status is what callers act on.
-            return Err(ApiError::new("downloadShard", resp.status(), "").into());
+            return Err(ApiError::bridge("downloadShard", resp.status(), "").into());
         }
         Ok(resp)
     }
@@ -307,7 +307,7 @@ impl NetworkApi {
             .await
             .map_err(redact_url)?;
         if !resp.status().is_success() {
-            return Err(ApiError::new("downloadShard range", resp.status(), "").into());
+            return Err(ApiError::bridge("downloadShard range", resp.status(), "").into());
         }
         // 206 Partial Content on success; a server ignoring Range yields 200
         // with the whole body, which would break our offset math — reject it.
