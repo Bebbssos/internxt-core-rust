@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::api::DriveApi;
 use crate::crypto;
+use crate::error::SessionDead;
 use crate::models::{Credentials, UserInfo};
 
 /// Performs legacy email/password login and returns credentials.
@@ -217,14 +218,17 @@ fn ws_refresh_required(exp: i64, iat: Option<i64>, now: i64) -> bool {
 ///
 /// `on_warn` receives best-effort diagnostic messages (a token/workspace refresh
 /// that failed but left a still-valid session); core never prints them itself.
+///
+/// A session that can't be used at all (expired token, malformed token or
+/// mnemonic) fails with a [`SessionDead`] in the error, so front-ends can tell
+/// it apart from a transient failure: see [`crate::error::is_session_dead`].
 pub async fn refresh_credentials(
     mut creds: Credentials,
     on_warn: impl Fn(&str),
 ) -> Result<(Credentials, bool)> {
-    let (exp, iat) = jwt_claims(&creds.token)
-        .ok_or_else(|| anyhow!("Stored credentials are invalid."))?;
+    let (exp, iat) = jwt_claims(&creds.token).ok_or(SessionDead::Invalid)?;
     if !crypto::validate_mnemonic(&creds.user.mnemonic) {
-        return Err(anyhow!("Stored credentials are invalid."));
+        return Err(SessionDead::Invalid.into());
     }
 
     let now = std::time::SystemTime::now()
@@ -233,7 +237,7 @@ pub async fn refresh_credentials(
         .unwrap_or(0);
 
     if exp - now <= 0 {
-        return Err(anyhow!("Your session has expired."));
+        return Err(SessionDead::Expired.into());
     }
 
     let mut changed = false;
@@ -311,15 +315,17 @@ async fn refresh_workspace_credentials(
         Some(t) => t.to_string(),
         None => return Ok(None),
     };
-    let bucket = v["bucket"].as_str().unwrap_or_default().to_string();
-    let user = v["credentials"]["networkUser"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let pass = v["credentials"]["networkPass"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    // Storing an empty bucket/user/pass would break every later workspace
+    // transfer; a reply missing one is an error, not a refresh.
+    let required = |v: &Value, what: &str| {
+        v.as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("workspace credentials response has no {what}"))
+    };
+    let bucket = required(&v["bucket"], "bucket")?;
+    let user = required(&v["credentials"]["networkUser"], "networkUser")?;
+    let pass = required(&v["credentials"]["networkPass"], "networkPass")?;
     Ok(Some((token_header, bucket, user, pass)))
 }
 
@@ -399,6 +405,36 @@ mod tests {
         // an expired workspace token would be silently treated as fine.
         assert!(ws_refresh_required(exp, Some(iat), exp));
         assert!(ws_refresh_required(exp, Some(iat), exp + 1));
+    }
+
+    #[tokio::test]
+    async fn refresh_credentials_marks_dead_sessions_as_such() {
+        let creds = |token: String, mnemonic: &str| Credentials {
+            token,
+            user: UserInfo {
+                email: "a@example.com".into(),
+                mnemonic: mnemonic.into(),
+                bucket: "b".into(),
+                bridge_user: "a@example.com".into(),
+                user_id: "u".into(),
+                root_folder_id: "r".into(),
+                ecc_private_key: None,
+                kyber_private_key: None,
+            },
+            workspace: None,
+        };
+        let valid = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let expired = make_jwt(r#"{"alg":"HS256"}"#, r#"{"exp":1000,"iat":500}"#);
+        let cases = [
+            (creds("not-a-jwt".into(), valid), "Stored credentials are invalid."),
+            (creds(expired.clone(), "not a mnemonic"), "Stored credentials are invalid."),
+            (creds(expired, valid), "Your session has expired."),
+        ];
+        for (c, msg) in cases {
+            let err = refresh_credentials(c, |_| {}).await.unwrap_err();
+            assert_eq!(err.to_string(), msg);
+            assert!(crate::error::is_session_dead(&err), "{err}");
+        }
     }
 
     #[test]

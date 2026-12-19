@@ -1,5 +1,17 @@
 use serde::{Deserialize, Serialize};
 
+/// Deserializer for `#[serde(default)]` fields that also reads an explicit
+/// `null` as the default. Plain `default` only covers an *absent* key, and the
+/// server sends `null` for several of these depending on plan and item age;
+/// one such item would otherwise fail a whole listing.
+fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
 /// Persisted credentials (our own format; stored AES-encrypted like the node CLI).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Credentials {
@@ -101,11 +113,11 @@ impl Credentials {
 /// Space usage breakdown (`GET /users/usage`). Bytes.
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct SpaceUsage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub drive: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub backups: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub total: u64,
 }
 
@@ -148,7 +160,7 @@ pub struct DownloadShard {
     /// Ciphertext byte length of this shard. Shards concatenate (ordered by
     /// `index`) into one continuous CTR stream, so this lets a range request
     /// skip whole shards and byte-range the boundary ones.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub size: u64,
 }
 
@@ -157,7 +169,7 @@ pub struct DownloadShard {
 #[derive(Deserialize, Debug, Clone)]
 pub struct DriveFileData {
     pub uuid: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub bucket: String,
     #[serde(rename = "fileId", default)]
     pub file_id: Option<String>,
@@ -172,7 +184,7 @@ pub struct DriveFileData {
     /// Whether the caller has this file marked as a favorite. Added to the
     /// backend DTOs alongside the favorites API (og sdk 1.20.x); absent from
     /// older responses, where it decodes as `false`.
-    #[serde(rename = "isFavorite", default)]
+    #[serde(rename = "isFavorite", default, deserialize_with = "null_default")]
     pub is_favorite: bool,
     /// Uuid of the folder the file sits in. Present on the reads that return a
     /// file from outside a folder listing (`/files/recents`, `/files/meta`),
@@ -203,7 +215,7 @@ pub struct DriveFileData {
     /// Thumbnails registered for this file. The folder listing, the folder tree
     /// and `/files/recents` carry them; `/files/{uuid}/meta` omits the key
     /// entirely, so an empty vec means "not reported here", not "none exist".
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub thumbnails: Vec<ThumbnailMeta>,
     /// The parent folder, inlined. Only `/files/recents` populates it — the
     /// folder listing, `/files/{uuid}/meta` and the folder tree all send the
@@ -285,7 +297,7 @@ pub struct ThumbnailMeta {
 
 #[derive(Deserialize)]
 struct RawThumbnailMeta {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     id: u64,
     #[serde(rename = "bucketId", default)]
     bucket_id_camel: Option<String>,
@@ -295,7 +307,7 @@ struct RawThumbnailMeta {
     bucket_file_camel: Option<String>,
     #[serde(rename = "bucket_file", default)]
     bucket_file_snake: Option<String>,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "null_default")]
     thumbnail_type: String,
     #[serde(default)]
     size: SizeField,
@@ -327,13 +339,13 @@ impl From<RawThumbnailMeta> for ThumbnailMeta {
 /// deserialize successfully; the useful bits are the network `bucket_file` and id.
 #[derive(Deserialize, Debug)]
 pub struct Thumbnail {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub id: u64,
-    #[serde(rename = "file_id", default)]
+    #[serde(rename = "file_id", default, deserialize_with = "null_default")]
     pub file_id: u64,
-    #[serde(rename = "bucket_file", default)]
+    #[serde(rename = "bucket_file", default, deserialize_with = "null_default")]
     pub bucket_file: String,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "null_default")]
     pub thumbnail_type: String,
     #[serde(default)]
     pub size: SizeField,
@@ -369,7 +381,7 @@ impl<'de> Deserialize<'de> for SizeField {
 #[derive(Deserialize, Debug, Clone)]
 pub struct FolderPathMeta {
     pub uuid: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub id: u64,
     #[serde(default)]
     pub plain_name: Option<String>,
@@ -387,10 +399,10 @@ pub struct FolderPathMeta {
     #[serde(default)]
     pub status: Option<String>,
     /// Deprecated upstream; only consulted when `status` is absent.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub deleted: bool,
     /// Deprecated upstream; only consulted when `status` is absent.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub removed: bool,
     #[serde(default)]
     pub created_at: Option<String>,
@@ -436,7 +448,7 @@ pub struct UserPublicKeyResponse {
     /// the hybrid `keys` object. Same value as `keys.ecc`.
     #[serde(rename = "publicKey", default)]
     pub public_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub keys: UserPublicKeys,
 }
 
@@ -448,23 +460,23 @@ pub struct VersioningLimits {
     /// Note this reports the *plan's* entitlement. On the account this was
     /// verified against it read `true` while no version was ever actually
     /// minted — see [`crate::api::DriveApi::get_file_versions`].
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub enabled: bool,
     /// Largest file, in bytes, eligible to be versioned.
-    #[serde(rename = "maxFileSize", default)]
+    #[serde(rename = "maxFileSize", default, deserialize_with = "null_default")]
     pub max_file_size: u64,
     /// How long a version is kept before the retention policy drops it.
-    #[serde(rename = "retentionDays", default)]
+    #[serde(rename = "retentionDays", default, deserialize_with = "null_default")]
     pub retention_days: u32,
     /// How many versions are kept per file.
-    #[serde(rename = "maxVersions", default)]
+    #[serde(rename = "maxVersions", default, deserialize_with = "null_default")]
     pub max_versions: u32,
 }
 
 /// Response of `GET /files/limits` (og `storageClient.getFileVersionLimits`).
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct FileLimits {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub versioning: VersioningLimits,
     /// Largest single upload the plan allows, in bytes. `None` when the plan
     /// sets no per-file cap (field null or absent).
@@ -475,7 +487,7 @@ pub struct FileLimits {
     /// a required `boolean` since sdk 1.20.x. Still decoded leniently, so a
     /// `false` from an older backend means "unknown or no", not proof the
     /// feature is off.
-    #[serde(rename = "photosAccess", default)]
+    #[serde(rename = "photosAccess", default, deserialize_with = "null_default")]
     pub photos_access: bool,
 }
 
@@ -494,7 +506,7 @@ pub struct FileVersion {
     /// Network (bridge) object holding this version's bytes. Downloading a
     /// version is an ordinary download of this id from the file's bucket —
     /// there is no version-specific download route.
-    #[serde(rename = "networkFileId", default)]
+    #[serde(rename = "networkFileId", default, deserialize_with = "null_default")]
     pub network_file_id: String,
     #[serde(default)]
     pub size: SizeField,
@@ -521,22 +533,25 @@ pub struct FileVersion {
 /// checking the flag.
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct FolderStats {
-    #[serde(rename = "fileCount", default)]
+    #[serde(rename = "fileCount", default, deserialize_with = "null_default")]
     pub file_count: u64,
-    #[serde(rename = "totalSize", default)]
+    #[serde(rename = "totalSize", default, deserialize_with = "null_default")]
     pub total_size: u64,
-    #[serde(rename = "isFileCountExact", default)]
+    #[serde(rename = "isFileCountExact", default, deserialize_with = "null_default")]
     pub is_file_count_exact: bool,
-    #[serde(rename = "isTotalSizeExact", default)]
+    #[serde(rename = "isTotalSizeExact", default, deserialize_with = "null_default")]
     pub is_total_size_exact: bool,
 }
 
 /// One node of `GET /folders/{uuid}/tree` — a folder with its files and,
 /// recursively, its subfolders. The whole subtree arrives in a single request.
+#[deprecated(
+    note = "`GET /folders/{uuid}/tree` answers HTTP 410 ENDPOINT_DEPRECATED; walk the folder with the paginated listings instead"
+)]
 #[derive(Deserialize, Debug, Clone)]
 pub struct FolderTree {
     pub uuid: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub id: u64,
     #[serde(rename = "plainName", default)]
     pub plain_name: Option<String>,
@@ -550,17 +565,23 @@ pub struct FolderTree {
     #[serde(default)]
     pub status: Option<String>,
     /// Files directly in this folder.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub files: Vec<DriveFileData>,
     /// Subfolders, each a full subtree of its own.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub children: Vec<FolderTree>,
 }
 
+#[allow(deprecated)]
 impl FolderTree {
     /// Total number of files in this subtree, including every descendant.
+    #[deprecated(
+        note = "`FolderTree` comes from an endpoint that answers HTTP 410"
+    )]
     pub fn total_files(&self) -> usize {
-        self.files.len() + self.children.iter().map(|c| c.total_files()).sum::<usize>()
+        #[allow(deprecated)]
+        let below = self.children.iter().map(|c| c.total_files()).sum::<usize>();
+        self.files.len() + below
     }
 
     /// Total number of folders below this node.
@@ -592,7 +613,7 @@ pub struct SearchResult {
     #[serde(default)]
     pub rank: Option<f64>,
     /// Trigram similarity of `name` against the query, 0.0..=1.0.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub similarity: f64,
     /// The partial item record the backend attaches to a hit, when it does.
     #[serde(default)]
@@ -765,9 +786,57 @@ mod tests {
         assert!(blank.is_live());
     }
 
+    /// The server sends an explicit `null` for several defaulted fields
+    /// depending on plan and item age. Each must decode to its default, not
+    /// fail the record (and with it the whole listing it sits in).
+    #[test]
+    #[allow(deprecated)]
+    fn explicit_null_decodes_to_the_default_for_every_defaulted_field() {
+        fn ok<T: serde::de::DeserializeOwned>(what: &str, v: serde_json::Value) -> T {
+            serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("{what}: {e} in {v}"))
+        }
+        let u: SpaceUsage = ok("SpaceUsage", json!({"drive": null, "backups": null, "total": null}));
+        assert_eq!((u.drive, u.backups, u.total), (0, 0, 0));
+        let s: DownloadShard = ok("DownloadShard", json!({"index": 0, "url": "u", "size": null}));
+        assert_eq!(s.size, 0);
+        let thumb = json!({"id": null, "type": null, "size": null, "bucketId": null,
+            "bucketFile": null, "maxWidth": null, "maxHeight": null});
+        let t: ThumbnailMeta = ok("ThumbnailMeta", thumb.clone());
+        assert_eq!((t.id, t.thumbnail_type.as_str()), (0, ""));
+        let f: DriveFileData = ok("DriveFileData", json!({"uuid": "u", "bucket": null, "fileId": null,
+            "size": null, "isFavorite": null, "thumbnails": null, "folder": null, "status": null}));
+        assert!(f.bucket.is_empty() && !f.is_favorite && f.thumbnails.is_empty());
+        let _: DriveFileData = ok("DriveFileData thumbs", json!({"uuid": "u", "thumbnails": [thumb]}));
+        let _: Thumbnail = ok("Thumbnail", json!({"id": null, "file_id": null, "bucket_file": null,
+            "type": null, "size": null}));
+        let m: FolderPathMeta = ok("FolderPathMeta", json!({"uuid": "u", "id": null, "deleted": null,
+            "removed": null}));
+        assert!(m.is_live());
+        let k: UserPublicKeyResponse = ok("UserPublicKeyResponse", json!({"publicKey": null, "keys": null}));
+        assert!(k.keys.ecc.is_none());
+        let l: FileLimits = ok("FileLimits", json!({"versioning": null, "maxUploadFileSize": null,
+            "photosAccess": null}));
+        assert!(!l.versioning.enabled && !l.photos_access);
+        let v: VersioningLimits = ok("VersioningLimits", json!({"enabled": null, "maxFileSize": null,
+            "retentionDays": null, "maxVersions": null}));
+        assert_eq!((v.max_file_size, v.retention_days, v.max_versions), (0, 0, 0));
+        let fv: FileVersion = ok("FileVersion", json!({"id": "1", "networkFileId": null, "size": null}));
+        assert!(fv.network_file_id.is_empty());
+        let st: FolderStats = ok("FolderStats", json!({"fileCount": null, "totalSize": null,
+            "isFileCountExact": null, "isTotalSizeExact": null}));
+        assert_eq!(st.file_count, 0);
+        let tree: FolderTree = ok("FolderTree", json!({"uuid": "u", "id": null, "files": null,
+            "children": [{"uuid": "c", "id": null, "files": null, "children": null}]}));
+        assert_eq!((tree.total_files(), tree.total_folders()), (0, 1));
+        let r: SearchResult = ok("SearchResult", json!({"id": "1", "itemId": "i", "itemType": "file",
+            "name": "n", "similarity": null}));
+        assert_eq!(r.similarity, 0.0);
+    }
+
     /// The tree's file objects are the listing's, so a caller taking files
     /// straight from a subtree gets the same timestamps and thumbnails.
     #[test]
+    #[allow(deprecated)]
     fn folder_tree_files_carry_the_timestamps_change_detection_needs() {
         let tree: FolderTree = serde_json::from_value(json!({
             "uuid": "root-uuid",
